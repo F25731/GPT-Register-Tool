@@ -333,8 +333,8 @@ def test_remail_default_otp_timeout_and_resend_share_single_owner():
     )
 
     wf.runtime.mailbox = SimpleNamespace(provider="icloud_url")
-    assert wf._otp_poll_timeout() == 300
-    assert auth_flow_otp._default_otp_timeout(wf.runtime.mailbox) == 300
+    assert wf._otp_poll_timeout() == mailbox_router.DEFAULT_ICLOUD_OTP_TIMEOUT_SECONDS
+    assert auth_flow_otp._default_otp_timeout(wf.runtime.mailbox) == mailbox_router.DEFAULT_ICLOUD_OTP_TIMEOUT_SECONDS
 
     wf.runtime.mailbox = SimpleNamespace(provider="remail")
     wf.runtime.otp.email_cfg = {"otp_timeout": 240}
@@ -409,7 +409,7 @@ def test_post_registration_skips_duplicate_deep_liveness_when_at_probe_200(tmp_p
     assert enqueue.call_args.kwargs["include_deep_liveness"] is False
 
 
-def test_preflight_cache_shares_gateway_verdict_across_rotated_sticky_sessions():
+def test_preflight_cache_isolates_rotated_sticky_sessions():
     from sms_tool.registration import preflight as rp
 
     rp.clear_preflight_cache()
@@ -444,11 +444,14 @@ def test_preflight_cache_shares_gateway_verdict_across_rotated_sticky_sessions()
         r2 = rp.registration_network_preflight(p2, proxy_attempts=1, use_cache=True)
         assert r1["ok"] is True and r2["ok"] is True
         assert "proxy" not in r2  # must not overwrite p2 with p1's rotated session
-        assert calls["n"] == 3
+        # Sticky session ids can map to different exits; each session gets its
+        # own three-check preflight instead of inheriting the first session's
+        # Cloudflare verdict.
+        assert calls["n"] == 6
 
         rp.invalidate_preflight_cache(p2)
         rp.registration_network_preflight(p1, proxy_attempts=1, use_cache=True)
-        assert calls["n"] == 6
+        assert calls["n"] == 9
     rp.clear_preflight_cache()
 
 
@@ -580,6 +583,54 @@ def test_recover_created_account_session_retries_once_when_cookie_present_but_at
     assert fetch_calls["n"] == 1
 
 
+def test_recover_created_account_session_propagates_the_relogin_failure_cause():
+    """The recovery lane's own error must reach ``existing_login_error``.
+
+    Without it the failure collapses to ``missing_auth_session_access_token``
+    (``auth_state``, retryable), so the batch retried the same account and the
+    audit blamed a code symptom instead of the ``/about-you`` landing.
+    """
+    from sms_tool.registration import account_stages
+
+    recover = Mock(
+        return_value={
+            "ok": False,
+            "error": "existing_login_landed_on_profile_step:https://auth.openai.com/about-you",
+        }
+    )
+    runtime = RegistrationRuntimeState(
+        create_ok=True,
+        existing_account=False,
+        access_token="",
+        session=SimpleNamespace(),
+        chat_base="https://chatgpt.com",
+        base_headers={},
+        username="user@example.com",
+        mailbox=object(),
+        proxy="",
+        device_id="did",
+        auth_base="https://auth.openai.com",
+    )
+    ops = SimpleNamespace(
+        _fetch_auth_session=Mock(),
+        _auth_session_access_token=lambda body: "",
+        _create_account_continue_url=lambda data: "",
+        _login_existing_account_with_email_otp=recover,
+        _set_oai_did_cookie=Mock(),
+        _stored_registration_totp=Mock(return_value=""),
+        _sanitize_text=lambda text: str(text),
+    )
+    wf: Any = SimpleNamespace(r=ops, runtime=runtime, _install_edge_challenge_hook=Mock())
+    with (
+        patch.object(account_stages.registration_checkpoint, "has_nextauth_session_cookie", return_value=False),
+        patch.object(account_stages, "_new_registration_session", Mock(return_value=object())),
+    ):
+        account_stages._recover_created_account_session(wf)
+
+    recover.assert_called_once()
+    assert runtime.existing_login_error.startswith("existing_login_landed_on_profile_step")
+
+
 def test_account_pipeline_timing_and_router_remail_default_timeout():
     from sms_tool.mailbox import router as mailbox_router
 
@@ -603,7 +654,11 @@ def test_account_pipeline_timing_and_router_remail_default_timeout():
         mailbox_router.poll_email_otp(SimpleNamespace(provider="remail"))
         mailbox_router.poll_email_otp(SimpleNamespace(provider="icloud_url"))
         mailbox_router.poll_email_otp(SimpleNamespace(provider="remail"), timeout=0)
-    assert seen_timeouts == [mailbox_router.DEFAULT_REMAIL_OTP_TIMEOUT_SECONDS, 300, 0]
+    assert seen_timeouts == [
+        mailbox_router.DEFAULT_REMAIL_OTP_TIMEOUT_SECONDS,
+        mailbox_router.DEFAULT_ICLOUD_OTP_TIMEOUT_SECONDS,
+        0,
+    ]
 
 
 def test_persist_registration_result_skips_deep_liveness_for_response_access_token_probe(tmp_path):
@@ -749,7 +804,9 @@ def test_preflight_singleflight_coalesces_concurrent_misses_and_touch_extends_tt
         _time.sleep(0.03)
         return SimpleNamespace(status_code=200, text="", headers={})
 
-    proxies = [f"http://user-region-us-sess-{i:06d}-sessTime-10:pw@gate-us.example:8668" for i in range(3)]
+    # Singleflight is per proxy identity; use the same sticky session for all
+    # followers so they legitimately coalesce into one three-check probe.
+    proxies = ["http://user-region-us-sess-000001-sessTime-10:pw@gate-us.example:8668"] * 3
 
     def worker(p: str) -> dict:
         barrier.wait(timeout=5.0)
@@ -806,7 +863,7 @@ def test_geo_resolver_and_phone_proxy_singleflight_coalesce_gateway_probes(tmp_p
     assert [g.country for g in geos] == ["US", "US", "US"]
     assert geo_calls["n"] == 1
 
-    # 2. phone_proxy.probe_proxy gateway cache + singleflight
+    # 2. phone_proxy.probe_proxy keeps sticky sessions isolated
     probe_calls = {"n": 0}
     probe_lock = threading.Lock()
     probe_barrier = threading.Barrier(3)
@@ -832,7 +889,7 @@ def test_geo_resolver_and_phone_proxy_singleflight_coalesce_gateway_probes(tmp_p
             probes = list(pool.map(run_probe, proxies))
     assert all(p["ok"] for p in probes)
     assert [p["proxy"] for p in probes] == proxies
-    assert probe_calls["n"] == 1
+    assert probe_calls["n"] == 3
 
 
 def test_bootstrap_closes_before_sentinel_so_total_does_not_double_count():
@@ -840,7 +897,7 @@ def test_bootstrap_closes_before_sentinel_so_total_does_not_double_count():
     import time as _time
     from sms_tool.registration import bootstrap_stages, orchestrator as reg_orch
     from sms_tool.registration.handlers import RegistrationEmailWorkflow
-    from sms_tool.registration.state import RegistrationStateMachine
+    from sms_tool.registration.state import PROTOCOL_PIPELINE, RegistrationStateMachine
 
     proxy = "http://user-region-us-sess-111111-sessTime-10:pw@gate-us.example:8668"
     ops = replace(
@@ -873,7 +930,13 @@ def test_bootstrap_closes_before_sentinel_so_total_does_not_double_count():
         patch.object(bootstrap_stages.registration_checkpoint, "load_resumable_checkpoint", return_value=None),
         patch.object(wf, "_persist_checkpoint", lambda *_a: None),
     ):
+        # The two stages moved from bootstrap into PROTOCOL_PIPELINE (2026-12-31),
+        # so the timing contract is now asserted over bootstrap + the pipeline's
+        # first two declared steps.
         bootstrap_stages.run_bootstrap(wf)
+        for step in PROTOCOL_PIPELINE[:2]:
+            assert step.state is not None
+            wf._run_stage(step.state, step.label, getattr(wf, step.method))
 
     timings = dict(wf.r._tl())
     assert set(timings.keys()) == {
@@ -2124,10 +2187,11 @@ def test_registration_network_preflight_runs_three_edge_checks_concurrently_and_
 
     assert verdict["ok"] is True
     assert verdict["country_code"] == "US"
-    cached = rp.fresh_preflight_verdict("http://user_sid222222-country-us:pw@proxyus.example:2000")
+    cached = rp.fresh_preflight_verdict(proxy)
     assert cached is not None
     assert cached["ok"] is True
     assert cached["country_code"] == "US"
+    assert rp.fresh_preflight_verdict("http://user_sid222222-country-us:pw@proxyus.example:2000") is None
     rp.clear_preflight_cache()
 
 
@@ -2140,12 +2204,18 @@ def test_static_registration_pool_skips_duplicate_geo_scheme_probes_when_openai_
         "http://user_sidbbbbbb-country-us:pw@proxyus.example:2000",
         "http://user_sidcccccc-country-us:pw@proxyus.example:2000",
     ]
-    store_key = (rp._gateway_cache_key(proxies[0]), "https://chatgpt.com", "https://auth.openai.com", "browser")
     with rp._PREFLIGHT_CACHE_LOCK:
-        rp._PREFLIGHT_CACHE[store_key] = (
-            rp.time.monotonic() + 120.0,
-            {"ok": True, "profile": "firefox144", "country_code": "US"},
-        )
+        for candidate in proxies:
+            store_key = (
+                rp._preflight_cache_proxy_key(candidate),
+                "https://chatgpt.com",
+                "https://auth.openai.com",
+                "browser",
+            )
+            rp._PREFLIGHT_CACHE[store_key] = (
+                rp.time.monotonic() + 120.0,
+                {"ok": True, "profile": "firefox144", "country_code": "US"},
+            )
 
     try:
         with (
@@ -2168,7 +2238,50 @@ def test_static_registration_pool_skips_duplicate_geo_scheme_probes_when_openai_
         rp.clear_preflight_cache()
 
 
-def test_phone_proxy_rotates_dead_sticky_sid_and_avoids_follower_stampede(tmp_path):
+def test_static_registration_pool_measures_geo_when_the_reused_preflight_verdict_has_no_country(tmp_path):
+    """2026-12-20 scan P1-1: a reused verdict without ``cf-ipcountry`` measured nothing.
+
+    Every attempt in the 12-12..12-19 batches audited ``egress_country_consistency``
+    as ``unknown``: the reuse shortcut returned ``country_code=""`` instead of
+    falling through to the geo probe, so ``actual_country`` (and the exit IP used
+    by the interleave) stayed empty for the whole batch.
+    """
+    from sms_tool.phone import phone_proxy
+    from sms_tool.registration import batch_runner, preflight as rp
+
+    rp.clear_preflight_cache()
+    proxies = [
+        "http://user_sidaaaaaa-country-us:pw@proxyus.example:2000",
+        "http://user_sidbbbbbb-country-us:pw@proxyus.example:2000",
+    ]
+    store_key = (rp._gateway_cache_key(proxies[0]), "https://chatgpt.com", "https://auth.openai.com", "browser")
+    with rp._PREFLIGHT_CACHE_LOCK:
+        rp._PREFLIGHT_CACHE[store_key] = (
+            rp.time.monotonic() + 120.0,
+            {"ok": True, "profile": "firefox144"},
+        )
+
+    def fake_live(candidate, expected_country=""):
+        return {"ok": True, "ip": "198.51.100.9", "country_code": "US", "country": "US"}
+
+    try:
+        with (
+            patch.object(batch_runner, "ProxyHealthTracker") as tracker_cls,
+            patch.object(phone_proxy, "_cache_path", return_value=tmp_path / "probe.json"),
+            patch.object(phone_proxy, "_TRANSIENT_CACHE", {}),
+            patch.object(phone_proxy, "_probe_proxy_live", side_effect=fake_live) as live_probe,
+        ):
+            tracker = tracker_cls.return_value
+            tracker.rank.side_effect = lambda items: list(items)
+            selected = batch_runner._select_static_registration_pool(proxies)
+
+        assert selected.actual_countries == {p: "US" for p in proxies}
+        assert live_probe.call_count >= 1
+    finally:
+        rp.clear_preflight_cache()
+
+
+def test_phone_proxy_rotates_dead_sticky_sid_without_cross_session_cache_reuse(tmp_path):
     from concurrent.futures import ThreadPoolExecutor
     import threading
     from sms_tool.phone import phone_proxy
@@ -2202,7 +2315,8 @@ def test_phone_proxy_rotates_dead_sticky_sid_and_avoids_follower_stampede(tmp_pa
 
     assert all(item["ok"] for item in outcomes)
     assert all(item["proxy"].startswith("http://") for item in outcomes)
-    # Singleflight leader rotated its dead sticky SID once (2 calls total), cached http://,
-    # and never fell back to socks5h:// or woke a 3-follower stampede.
-    assert len(calls) == 2
+    # Each sticky SID is probed independently; only the first failed session
+    # rotates once.  A gateway-level cache would incorrectly collapse this to
+    # two calls and reuse one session's exit for all followers.
+    assert len(calls) == 5
     assert all(c.startswith("http://") for c in calls)

@@ -201,8 +201,8 @@ public sealed class DesktopWindowSmokeTests
                 && editor.DataContext is SettingFieldViewModel field
                 && field.Key == "registration_driver");
         // Keep in sync with SettingsCatalog's registration_driver options:
-        // protocol / playwright / roxy / cloak / camoucat.
-        Assert.Equal(5, driverEditor.Items.Count);
+        // protocol / playwright / roxy / cloak / camoucat / browser302.
+        Assert.Equal(6, driverEditor.Items.Count);
         Assert.True(contentScrollViewer.ScrollableHeight > 0);
         Assert.Equal(Visibility.Visible, outerVerticalBar.Visibility);
     }
@@ -885,7 +885,7 @@ public sealed class DesktopWindowSmokeTests
         Assert.Equal(2, box.SelectedIndex);
         string?[] tags = box.Items.Cast<ComboBoxItem>().Select(item => item.Tag as string).ToArray();
         Assert.Equal(
-            new[] { "txt", "json", "cpa", "sub2api", "cockpit", "9router", "codex", "axonhub", "codexmanager" },
+            new[] { "txt", "json", "cpa", "sub2api", "cockpit", "9router", "codex", "axonhub", "codexmanager", "emails" },
             tags);
         Assert.Equal("CPA JSON", ((ComboBoxItem)box.Items[2]!).Content);
         TextBlock description = FindVisualChildren<TextBlock>(dialog)
@@ -1360,6 +1360,11 @@ public sealed class DesktopWindowSmokeTests
 
         public Task<ProtocolCardPaymentResult> ExecuteAsync(
             ProtocolCardPaymentRequest request,
+            CancellationToken cancellationToken)
+            => throw new NotSupportedException();
+
+        public Task<ProtocolCardPaymentResult> CreateCheckoutLinkAsync(
+            ProtocolCardCheckoutLinkRequest request,
             CancellationToken cancellationToken)
             => throw new NotSupportedException();
     }

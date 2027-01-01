@@ -31,7 +31,7 @@ from .account_identity import (
 )
 from .wham_usage import format_wham_usage_label, parse_wham_usage
 from ..transport.auth_headers import auth_impersonate, chatgpt_headers
-from ..config import CFG
+from ..config import CFG, is_remote_browser_driver
 from ..proxy.entry import normalize_proxy_url, redact_proxy_url as _redact_proxy_url
 from ..proxy.routing import (
     proxy_pool_for,
@@ -80,6 +80,20 @@ def browser_fetch_for_account(
     driver = str(browser_identity.get("driver") or "").strip().lower()
 
     if not driver:
+        yield None
+        return
+    if is_remote_browser_driver(driver):
+        # Cloud browser containers are per-account compute; opening a fresh
+        # cloud browser just to run HTTP probes wastes ~25s and container
+        # budget (and can shift exit IP). Yield None so callers use HTTP.
+        # Pin a Windows Chrome impersonation for browser302's Chrome 159 Win32
+        # container: curl_cffi's DEFAULT_CHROME (chrome154) is a macOS build,
+        # so a macOS UA/TLS on follow-up wham/usage probes would split the
+        # account's identity from the registration fingerprint.
+        if driver == "browser302":
+            from ..transport.auth_headers import set_auth_fingerprint
+
+            set_auth_fingerprint("chrome152")
         yield None
         return
 
@@ -178,14 +192,12 @@ def liveness_probe_candidates(
 ) -> list[tuple[str | None, str]]:
     """Ordered ``(proxy, source)`` egress candidates for one liveness probe.
 
-    The desktop forwards the pool's first entry as ``--proxy`` next to the whole
-    ``--proxy-pool`` (``BackendCommandPlanner.AppendProxyPool``). An explicit
-    value that is already a configured pool member is therefore dropped to the
-    pool: pinning it as a dedicated egress sent every account in a batch to the
-    same sticky session and skipped the pool rotation (measured 2026-12-16:
-    25/25 accounts probed sessid-1 through the dead ``:7777`` gateway, and
-    Oxylabs on ``:10000`` aborts ~10% of CONNECTs). A genuinely separate
-    explicit proxy keeps precedence.
+    A ``--proxy`` that the ``--proxy-pool`` already carries is dropped once, in
+    ``commands.cli_dispatch.drop_pool_member_explicit``, so the pool's
+    per-account rotation decides instead of pinning every account of a batch to
+    one sticky session (measured 2026-12-16: 25/25 accounts probed sessid-1
+    through the dead ``:7777`` gateway). A genuinely separate explicit proxy
+    keeps precedence.
 
     The pool tail is rotated by ``pool_offset`` (the account's row index in the
     batch) so concurrent workers spread across sessions, capped at ``limit``.
@@ -195,8 +207,6 @@ def liveness_probe_candidates(
     pool = [normalize_proxy_url(item) for item in (configured or [])]
     pool = [item for item in pool if item]
     explicit = normalize_proxy_url(proxy or "")
-    if explicit and pool and explicit in pool:
-        explicit = ""
 
     candidates: list[tuple[str | None, str]] = []
     if explicit:

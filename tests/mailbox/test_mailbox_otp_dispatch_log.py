@@ -20,6 +20,8 @@ import logging
 import unittest
 from unittest import mock
 
+from sms_tool.mailbox import config as mailbox_config
+from sms_tool.mailbox import polling as mailbox_polling
 from sms_tool.mailbox import router as mailbox
 from sms_tool.mailbox import service as mailbox_service
 from sms_tool.mailbox import strategies as mailbox_strategies
@@ -60,7 +62,7 @@ class MailboxOtpDispatchLogTests(unittest.TestCase):
     def setUp(self):
         self.records: list[logging.LogRecord] = []
         self.handler = _RecordingHandler(self.records)
-        self.logger = logging.getLogger(mailbox.__name__)
+        self.logger = logging.getLogger(mailbox_polling.__name__)
         self.old_level = self.logger.level
         self.logger.setLevel(logging.INFO)
         self.logger.addHandler(self.handler)
@@ -75,14 +77,14 @@ class MailboxOtpDispatchLogTests(unittest.TestCase):
 
         with (
             mock.patch.object(mailbox_strategies, "resolve_otp_poller", return_value=fake_poller),
-            mock.patch.object(mailbox, "mailbox_email_config", return_value={}),
-            mock.patch.object(mailbox, "provider_otp_issued_after", return_value=0),
+            mock.patch.object(mailbox_config, "mailbox_email_config", return_value={}),
+            mock.patch.object(mailbox_polling, "provider_otp_issued_after", return_value=0),
             mock.patch.object(
-                mailbox,
+                mailbox_config,
                 "mailbox_proxy_candidates",
                 return_value=[proxy] if proxy else [],
             ),
-            mock.patch.object(mailbox, "resolve_mailbox_proxy", return_value=proxy),
+            mock.patch.object(mailbox_config, "resolve_mailbox_proxy", return_value=proxy),
         ):
             return mailbox.poll_email_otp(_FakeMailbox(provider), timeout=300, proxy=proxy)
 
@@ -151,6 +153,8 @@ class MailboxServiceDispatchLogTests(unittest.TestCase):
 
     def _poll(self, proxy=None, issued_after_unix=0):
         service = dataclasses.replace(mailbox_service.MailboxService.create(), providers=_FakeRegistry())
+        # ``MailboxService.poll_otp`` imports these lazily from ``mailbox.router``,
+        # so the router re-export is the patch seam for this path.
         with (
             mock.patch.object(mailbox, "mailbox_proxy_candidates", return_value=[proxy] if proxy else []),
             mock.patch.object(mailbox, "mailbox_email_config", return_value={}),
@@ -201,3 +205,23 @@ class MailboxServiceDispatchLogTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_icloud_url_otp_poll_default_is_ninety_seconds():
+    """7 recorded icloud_url polls (5 processes, 2026-12-26..12-30) burned their
+    full 253-295 s and never delivered a code; the 16:20 batch spent 253 s of a
+    323 s run on one poll. The provider default is the single owner of that
+    budget, so both the registration and relogin lanes shorten together."""
+    from sms_tool.mailbox.polling import (
+        DEFAULT_ICLOUD_OTP_TIMEOUT_SECONDS,
+        DEFAULT_REMAIL_OTP_TIMEOUT_SECONDS,
+        default_otp_timeout_for_provider,
+    )
+
+    assert default_otp_timeout_for_provider("icloud_url") == DEFAULT_ICLOUD_OTP_TIMEOUT_SECONDS
+    assert DEFAULT_ICLOUD_OTP_TIMEOUT_SECONDS == 90
+    assert default_otp_timeout_for_provider("ICLOUD_URL") == 90
+    # remail and the generic fallback are untouched.
+    assert default_otp_timeout_for_provider("remail") == DEFAULT_REMAIL_OTP_TIMEOUT_SECONDS
+    assert default_otp_timeout_for_provider("gmail") == 300
+    assert default_otp_timeout_for_provider("") == 300

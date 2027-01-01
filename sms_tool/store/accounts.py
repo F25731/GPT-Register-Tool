@@ -4,12 +4,14 @@ import logging
 
 from collections.abc import Mapping
 from pathlib import Path
+from typing import Any
 import json
 import sqlite3
 import time
 
 from ..accounts.account_models import AccountSessionModel
 from ..config import ConfigInput
+from ..kernel.session_derived import derived_columns
 
 from .connection import _connect, init_database
 from .normalize import (
@@ -148,6 +150,7 @@ def upsert_account(
     if has_refresh_token and status not in {"at_invalid", "account_deactivated"}:
         safe_snapshot["error"] = ""
     raw_json = json.dumps(safe_snapshot, ensure_ascii=False, separators=(",", ":"))
+    derived = derived_columns(safe_snapshot)
     error_value = "" if has_refresh_token and status != "account_deactivated" else model.error
     terminal_state = _terminal_state_from(status, error_value, raw_json)
 
@@ -223,6 +226,7 @@ def upsert_account(
         "created_at": created_at,
         "updated_at": now,
         "raw_json": raw_json,
+        **derived,
     }
 
     columns = list(row)
@@ -387,6 +391,53 @@ def get_account_record(email, *, runtime_config: ConfigInput = None):
     return dict(row) if row else {}
 
 
+def account_payloads(
+    emails: Any = None,
+    *,
+    list_accounts: Any = None,
+    get_record: Any = None,
+    runtime_config: ConfigInput = None,
+) -> list[dict]:
+    """Merged payloads for a batch of emails (explicit list, else every saved account).
+
+    One owner for the "load N accounts for a batch probe" loop: promotion and
+    payment-qualification both re-implemented it, and both had to remember the
+    ``raw_json`` merge that :func:`get_account_payload` exists for.
+    ``get_record``/``list_accounts`` default to the store readers; tests inject
+    their own.
+    """
+    reader = get_record or get_account_record
+    requested = [str(e or "").strip().lower() for e in (emails or []) if str(e or "").strip()]
+    if not requested and list_accounts is not None:
+        requested = [str(row.get("email") or "").strip().lower() for row in list_accounts()]
+    out: list[dict] = []
+    for email in dict.fromkeys(item for item in requested if item):
+        record = reader(email) if get_record is not None else reader(email, runtime_config=runtime_config)
+        data = _merge_account_payload(record)
+        data["email"] = email
+        out.append(data)
+    return out
+
+
+def _merge_account_payload(record: Any) -> dict:
+    """``raw_json`` payload with the row's non-empty columns layered over it."""
+    if not record:
+        return {}
+    data: dict = {}
+    raw_json = str(record.get("raw_json") or "").strip()
+    if raw_json:
+        try:
+            parsed = json.loads(raw_json)
+        except ValueError:
+            parsed = None
+        if isinstance(parsed, dict):
+            data.update(parsed)
+    for key, value in record.items():
+        if value not in (None, ""):
+            data[key] = value
+    return data
+
+
 def get_account_payload(email, *, runtime_config: ConfigInput = None) -> dict:
     """Account row with its ``raw_json`` payload merged in.
 
@@ -404,24 +455,9 @@ def get_account_payload(email, *, runtime_config: ConfigInput = None) -> dict:
     Row columns win over the payload on conflict, and empty columns do not
     overwrite a payload value -- the same merge order as
     ``accounts.account_recovery._local_account_data`` and
-    ``accounts.promotion_batch.refresh_promotion_statuses``.
+    :func:`account_payloads`.
     """
-    record = get_account_record(email, runtime_config=runtime_config)
-    if not record:
-        return {}
-    data: dict = {}
-    raw_json = str(record.get("raw_json") or "").strip()
-    if raw_json:
-        try:
-            parsed = json.loads(raw_json)
-        except ValueError:
-            parsed = None
-        if isinstance(parsed, dict):
-            data.update(parsed)
-    for key, value in record.items():
-        if value not in (None, ""):
-            data[key] = value
-    return data
+    return _merge_account_payload(get_account_record(email, runtime_config=runtime_config))
 
 
 def get_account_record_by_id(account_id, *, runtime_config: ConfigInput = None):  # noqa: E302
@@ -471,11 +507,26 @@ def get_account_records(emails, *, runtime_config: ConfigInput = None):
     return result
 
 
-def list_account_records(*, runtime_config: ConfigInput = None):
+def list_account_records(*, runtime_config: ConfigInput = None, include_raw_json: bool = True):
+    """List account rows, newest first.
+
+    ``include_raw_json=False`` projects every column except ``raw_json`` (23 MB
+    on a 435-row database) so the desktop list read can serve the table's
+    derived columns without dragging the blob; the D10 materialized columns
+    carry the fields the grid renders. ``read_account`` (detail) still selects
+    ``raw_json`` for the token-free session snapshot.
+    """
     init_database(runtime_config=runtime_config)
     conn = _connect(runtime_config=runtime_config)
     try:
-        rows = conn.execute("SELECT * FROM accounts ORDER BY updated_at DESC").fetchall()
+        if include_raw_json:
+            rows = conn.execute("SELECT * FROM accounts ORDER BY updated_at DESC").fetchall()
+        else:
+            columns = [row["name"] for row in conn.execute("PRAGMA table_info(accounts)") if row["name"] != "raw_json"]
+            # Column names come from PRAGMA table_info, values stay bound.
+            # pi-lens-ignore: python-sql-injection
+            query = "SELECT " + ", ".join(columns) + " FROM accounts ORDER BY updated_at DESC"
+            rows = conn.execute(query).fetchall()
     finally:
         conn.close()
     return [dict(row) for row in rows]
@@ -647,6 +698,8 @@ def migrate_account_email(old_email, new_email, verified_data, *, runtime_config
             "updated_at": now,
             "raw_json": raw_json,
         }
+        derived_source = raw_existing if isinstance(raw_existing, dict) else safe
+        updates.update(derived_columns(derived_source))
         if session_path:
             session_target = Path(session_path)
             session_target.parent.mkdir(parents=True, exist_ok=True)

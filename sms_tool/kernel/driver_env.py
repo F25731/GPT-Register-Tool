@@ -41,6 +41,7 @@ class RegistrationDriver(str, Enum):
     ROXY = "roxy"
     CLOAK = "cloak"
     CAMOUCAT = "camoucat"
+    BROWSER302 = "browser302"
 
 
 @dataclass(frozen=True)
@@ -61,6 +62,9 @@ class BrowserDriverSpec:
     supports_browser_fetch: bool = True
     supports_profile_persistence: bool = True
     supports_crash_recovery: bool = True
+    # Browser runs in a provider's cloud container, so a probe from this host
+    # through the proxy does not measure the browser's actual egress path.
+    remote_browser: bool = False
 
 
 # Canonical driver registry. This is the only place the driver vocabulary and
@@ -105,6 +109,14 @@ DRIVERS: dict[str, BrowserDriverSpec] = {
         # notice); kept so a config written by an older build still resolves.
         frozenset({"camoucat", "camoufox", "camou", "fox", "cf"}),
     ),
+    RegistrationDriver.BROWSER302.value: BrowserDriverSpec(
+        "browser302",
+        frozenset({"browser302", "b302"}),
+        # Each cloud container is opened for one account and torn down on close.
+        supports_profile_persistence=False,
+        supports_context_reuse=False,
+        remote_browser=True,
+    ),
 }
 
 
@@ -132,6 +144,16 @@ def normalize_registration_driver(value: Any = None, config: Mapping[str, Any] |
     if not raw:
         return RegistrationDriver.PROTOCOL.value
     raise ValueError(f"unsupported registration driver: {raw}")
+
+
+def is_remote_browser_driver(value: Any = None) -> bool:
+    """Whether the driver renders pages in a remote cloud browser, not locally."""
+    try:
+        key = normalize_registration_driver(value)
+    except ValueError:
+        return False
+    spec = DRIVERS.get(key)
+    return bool(spec is not None and spec.remote_browser)
 
 
 def driver_choices() -> list[str]:
@@ -205,6 +227,20 @@ DRIVER_ENV_OVERRIDES: dict[str, dict[str, tuple[str, str]]] = {
         "max_width": ("CAMOUCAT_MAX_WIDTH", "int"),
         "max_height": ("CAMOUCAT_MAX_HEIGHT", "int"),
     },
+    "browser302": {
+        "api_key": ("BROWSER302_API_KEY", "str"),
+        "api_base": ("BROWSER302_API_BASE", "str"),
+        "country": ("BROWSER302_COUNTRY", "str"),
+        "platform": ("BROWSER302_PLATFORM", "str"),
+        "group": ("BROWSER302_GROUP", "str"),
+        "isolate_group_per_session": ("BROWSER302_ISOLATE_GROUP", "bool"),
+        "fingerprint": ("BROWSER302_FINGERPRINT_JSON", "json"),
+        "proxy_mode": ("BROWSER302_PROXY_MODE", "str"),
+        "humanize_mode": ("BROWSER302_HUMANIZE_MODE", "str"),
+        "use_lane_proxy": ("BROWSER302_USE_LANE_PROXY", "bool"),
+        "keep_browser_open": ("BROWSER302_KEEP_BROWSER_OPEN", "bool"),
+        "delete_session_after_run": ("BROWSER302_DELETE_SESSION_AFTER_RUN", "bool"),
+    },
 }
 
 
@@ -227,9 +263,12 @@ def driver_config(config: Mapping[str, Any], name: str) -> Mapping[str, Any]:
     drivers = registration.get("drivers") if isinstance(registration, Mapping) else {}
     legacy = LEGACY_DRIVER_NAMES.get(name, "")
     value = drivers.get(name) if isinstance(drivers, Mapping) else {}
-    if (not isinstance(value, Mapping) or not value) and legacy and isinstance(drivers, Mapping):
-        value = drivers.get(legacy)
     result = dict(value) if isinstance(value, Mapping) else {}
+    if legacy and isinstance(drivers, Mapping):
+        legacy_value = drivers.get(legacy)
+        if isinstance(legacy_value, Mapping):
+            for legacy_key, legacy_item in legacy_value.items():
+                result.setdefault(legacy_key, legacy_item)
 
     for key, (env_name, value_type) in DRIVER_ENV_OVERRIDES.get(name, {}).items():
         raw = os.getenv(env_name)

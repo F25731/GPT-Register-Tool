@@ -8,12 +8,12 @@ import threading
 import time
 from collections.abc import Mapping
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 from urllib.parse import urlsplit
 
-from ..kernel.cross_process_gate import cross_process_write_lock
 from ..kernel.native_loader import load_native_module
 from ..kernel.paths import runtime_file
+from ..kernel.state_file import read_state_file, update_state_file, write_state_file
 from .entry import strip_session_id
 
 _NATIVE_PROXY_HEALTH = load_native_module(
@@ -78,11 +78,7 @@ class ProxyHealthTracker:
         return cls.key(canonical)
 
     def _read(self) -> dict[str, dict[str, Any]]:
-        try:
-            value = json.loads(self._path.read_text(encoding="utf-8"))
-            return value if isinstance(value, dict) else {}
-        except (OSError, ValueError, TypeError):
-            return {}
+        return cast(dict[str, dict[str, Any]], read_state_file(self._path))
 
     @staticmethod
     def _prune_stale(data: dict[str, dict[str, Any]], now: float) -> None:
@@ -98,45 +94,37 @@ class ProxyHealthTracker:
             data.pop(key, None)
 
     def _write(self, data: dict[str, dict[str, Any]]) -> None:
-        self._path.parent.mkdir(parents=True, exist_ok=True)
-        temp = self._path.with_suffix(self._path.suffix + ".tmp")
-        temp.write_text(json.dumps(data, ensure_ascii=True, separators=(",", ":")), encoding="utf-8")
-        temp.replace(self._path)
+        # ``record`` writes through ``update_state_file`` (which holds both locks
+        # across its read-modify-write), so nothing calls this directly today;
+        # kept for the patch surface the tests use.
+        write_state_file(self._path, data, compact=True, locked=False)
 
     def record(self, proxy: str, *, ok: bool, error: str = "") -> None:
         key = self.template_key(proxy)
         if key == ":0":
             return
-        lock_path = self._path.with_suffix(self._path.suffix + ".lock")
-        with _FILE_LOCK, cross_process_write_lock(lock_path):
-            data = self._read()
-            keys = [key]
-            endpoint = self._endpoint_key(proxy)
-            if endpoint not in keys:
-                keys.append(endpoint)
-            now = time.time()
+
+        # Persist both the gateway aggregate and the exact sticky-session row.
+        # Ranking needs the aggregate success rate, but a cooling session must
+        # not be selected merely because a sibling session on the same endpoint
+        # is healthy.
+        keys = [key]
+        for extra in (self.key(proxy), self._endpoint_key(proxy)):
+            if extra not in keys:
+                keys.append(extra)
+        now = time.time()
+
+        def mutate(data: dict[str, Any]) -> None:
             for item_key in keys:
                 row = data.setdefault(
                     item_key,
                     {"success": 0, "failure": 0, "cooldown_until": 0, "last_error": "", "updated_at": now},
                 )
-                last_ts = float(row.get("updated_at") or 0)
-                if last_ts > 0 and (now - last_ts) >= _DECAY_WINDOW_SECONDS:
-                    row["success"] = int(row.get("success", 0) or 0) // 2
-                    row["failure"] = int(row.get("failure", 0) or 0) // 2
-                row["success" if ok else "failure"] = int(row.get("success" if ok else "failure", 0) or 0) + 1
-                row["last_error"] = "" if ok else str(error or "")[:120]
-                row["updated_at"] = now
-                if (
-                    not ok
-                    and int(row.get("failure", 0)) >= 3
-                    and int(row.get("failure", 0)) > int(row.get("success", 0))
-                ):
-                    row["cooldown_until"] = now + 120
-                if ok:
-                    row["cooldown_until"] = 0
+                _record_row(row, ok=ok, error=error, now=now)
             self._prune_stale(data, now)
-            self._write(data)
+
+        with _FILE_LOCK:
+            update_state_file(self._path, mutate, compact=True)
 
     def rank(self, proxies: list[str]) -> list[str]:
         """Order candidates worst-last: cooling, then worst success rate, then most failed.
@@ -166,6 +154,11 @@ class ProxyHealthTracker:
             and type(self)._read is ProxyHealthTracker._read
             and "_read" not in self.__dict__
             and all(isinstance(p, str) for p in proxies)
+            # The native fast path predates exact sticky-session cooldowns.
+            # Keep it for static endpoints, but use the Python scorer whenever
+            # a candidate carries session identity so per-session cooldowns are
+            # honored consistently.
+            and all(self.key(p) == self.template_key(p) for p in proxies)
         ):
             with _FILE_LOCK, self._lock:
                 try:
@@ -179,16 +172,40 @@ class ProxyHealthTracker:
         return _rank_proxies_from_data(data, proxies, now)
 
 
+def _record_row(row: dict[str, Any], *, ok: bool, error: str, now: float) -> None:
+    """Fold one outcome into one health row (decay, counters, cooldown)."""
+    last_ts = float(row.get("updated_at") or 0)
+    if last_ts > 0 and (now - last_ts) >= _DECAY_WINDOW_SECONDS:
+        row["success"] = int(row.get("success", 0) or 0) // 2
+        row["failure"] = int(row.get("failure", 0) or 0) // 2
+    field = "success" if ok else "failure"
+    row[field] = int(row.get(field, 0) or 0) + 1
+    row["last_error"] = "" if ok else str(error or "")[:120]
+    row["updated_at"] = now
+    failure = int(row.get("failure", 0) or 0)
+    if ok:
+        row["cooldown_until"] = 0
+    elif failure >= 3 and failure > int(row.get("success", 0) or 0):
+        row["cooldown_until"] = now + 120
+
+
 def _rank_proxies_from_data(data: Mapping[str, Any], proxies: list[str], now: float) -> list[str]:
     def score(proxy: str) -> tuple[int, float, int]:
-        row = (
-            data.get(ProxyHealthTracker.template_key(proxy))
-            or data.get(ProxyHealthTracker.key(proxy))
-            or data.get(ProxyHealthTracker._endpoint_key(proxy), {})
+        # Prefer aggregate counters for stable ranking, but inspect all three
+        # identities for cooldown.  The exact sticky-session row is the one
+        # that prevents a failed session from being selected behind a healthy
+        # sibling on the same gateway.
+        exact = data.get(ProxyHealthTracker.key(proxy), {})
+        template = data.get(ProxyHealthTracker.template_key(proxy), {})
+        endpoint = data.get(ProxyHealthTracker._endpoint_key(proxy), {})
+        # Only a non-empty mapping represents an actual recorded row. Using
+        # ``isinstance(candidate, Mapping)`` alone treated a missing key's ``{}``
+        # default as an existing clean record and masked the endpoint stats.
+        rows = [row for row in (exact, template, endpoint) if isinstance(row, Mapping) and row]
+        row = next(
+            (candidate for candidate in (exact, template, endpoint) if isinstance(candidate, Mapping) and candidate), {}
         )
-        if not isinstance(row, Mapping):
-            row = {}
-        cooldown = float(row.get("cooldown_until", 0) or 0)
+        cooldown = max((float(candidate.get("cooldown_until", 0) or 0) for candidate in rows), default=0.0)
         if cooldown > now:
             return (1, cooldown, 0)
         success = int(row.get("success", 0) or 0)

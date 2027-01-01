@@ -576,10 +576,138 @@ def test_summary_facts_are_pinned():
         # ordered_pairs 128 -> 126 (-2), mutual_pairs 10 -> 7 (-3, breaking
         # `sms_tool <-> payment`, `proxy <-> transport`, `desktop <-> registration`),
         # minority_edges 22 -> 19 (-3), delayed_cross_dir_edges=302 unchanged.
-        "total_module_edges": 581,
-        "ordered_pairs": 126,
-        "mutual_pairs": 7,
-        "minority_edges": 19,
+        # 2026-12-20 (deep-scan T1 cleanup): 581 -> 580 (-1). Retiring the
+        # 0.5x `browser-fingerprint-validate-rs` unit dropped the only
+        # `kernel.native_loader` import in `browser/fingerprint_pool.py`, so the
+        # `browser -> kernel` pair goes 3 -> 2 (strictly downward, no new edge).
+        # 2026-12-20 (deep-scan T2 / D2 `paypal/extract.py` split): 580 -> 599
+        # (+19, reviewed increase; ordered_pairs 126, mutual_pairs 7,
+        # minority_edges 19 unchanged). Splitting the 1,119-line class into
+        # `paypal/extract_{proxy,checkout,stripe,approve}.py` duplicates its
+        # inward imports per stage module (`paypal -> payment` 6 -> 20,
+        # `paypal -> transport` 4 -> 7, `paypal -> kernel` 9 -> 10,
+        # `paypal -> proxy` 3 -> 4); every added edge points inward at a Layer-5
+        # leaf. The alternative -- routing all four stage modules through one
+        # shared imports module -- would only move the same edges behind an
+        # extra module.
+        # 2026-12-20 (deep-scan T3 / D3+D7 splits): 599 -> 620 (+21, reviewed
+        # increase; ordered_pairs 126, mutual_pairs 7, minority_edges 19,
+        # delayed_cross_dir_edges 316 unchanged). Splitting
+        # `commands/registration.py` into `registration_{contract,promotion,persist,at200}.py`
+        # and `mailbox/router.py` into `mailbox/{config,polling}.py` repeats the
+        # parent module's inward imports per stage module:
+        # `commands -> sms_tool` 2 -> 3, `commands -> kernel` 2 -> 4,
+        # `commands -> registration` 4 -> 11, `mailbox -> sms_tool` 3 -> 6,
+        # `mailbox -> providers` 10 -> 18. Every added edge points inward at a
+        # Layer-4/5 leaf (config, kernel, providers, registration), and the
+        # alternative -- routing all moved functions through one shared imports
+        # module -- only hides the same edges behind an extra module.
+        # 2026-12-20 (deep-scan T4 / D8 mailbox vocabulary leaf): 620 -> 624
+        # (+4, reviewed increase; ordered_pairs 126 -> 129, mutual_pairs
+        # 7 -> 6, minority_edges 19 -> 11, delayed_cross_dir_edges 316 -> 317).
+        # The provider-independent vocabulary (`mailbox_vocab/{types,errors,
+        # quarantine,mail_otp}.py`) moved out of `sms_tool/mailbox/`, so the
+        # 8 `providers -> mailbox` edges became `providers -> mailbox_vocab`
+        # and the `mailbox <-> providers` mutual pair is gone. Four shims in
+        # `sms_tool/mailbox/` re-export the old paths (4 new `mailbox ->
+        # mailbox_vocab` edges), and `mailbox_vocab` imports two Layer-5 leaves
+        # (`config`, `kernel`) plus one root (`sms_tool` via `quarantine`).
+        # 2026-12-20 (A2 retirement): 628 -> 627 (-1). Retiring the below-1.1x
+        # `wham-usage-rs` unit removed its only `kernel.native_loader` import in
+        # `accounts/wham_usage.py`, so `accounts -> kernel` drops by one.
+        # The net +4 is the shim re-export cost of keeping historical import
+        # paths alive, paid once instead of rewriting ~41 test call sites.
+        # 2026-12-20 (deep-scan T4 / D10 materialized derived columns):
+        # 624 -> 628 (+4, reviewed increase; ordered_pairs 129, mutual_pairs 6,
+        # minority_edges 11, delayed 317 unchanged). The single derivation
+        # owner `kernel/session_derived.py` is imported at module scope by
+        # `desktop/read.py` (+1 `desktop -> kernel`) and by the write path
+        # `store/{connection,accounts,markers}.py` (+3 `store -> kernel`).
+        # Every added edge points inward at Layer 5; the alternative (keeping
+        # the derivation duplicated in desktop and store) is the drift risk
+        # the materialization exists to remove.
+        # 2026-12-23 (upi_link re-registration + in-process Sentinel):
+        # 627 -> 673 edges (+46, reviewed increase), ordered_pairs 129 -> 136,
+        # mutual_pairs=6 and minority_edges=11 unchanged, delayed_cross_dir_edges
+        # 322 -> 329. Re-registered `sms_tool/upi_link` as a layer-4 subpackage
+        # after the 2026-11-24 retirement. The seven new pairs are inward or
+        # same-layer: `upi_link -> geo` 1, `kernel` 3, `payment` 27, `paypal` 1,
+        # `proxy` 5, `sentinel` 1, `transport` 8. Sentinel minting now uses
+        # `sms_tool.sentinel`; `upi_link/_vendor` is gone. Five new deferred
+        # delayed imports carry reasons in `delayed_import_reasons.json`.
+        # 2026-12-23 (cross-process lock + cookie/env leaf convergence):
+        # 673 -> 679 edges (+6, reviewed increase), ordered_pairs 136 -> 137,
+        # mutual_pairs=6 and minority_edges=11 unchanged, delayed_cross_dir_edges
+        # 329 -> 331. Two new Layer-1 leaves with one owner each
+        # (`kernel/env_values.py` for env coercion, `kernel/cookie_header.py`
+        # for Cookie header parsing) replace three duplicated pure-Python
+        # copies: `payment -> kernel` +2, `session -> kernel` +2,
+        # `upi_link -> kernel` +1 (`upi_link/env.py` delegates), and
+        # `upi_link/env.py::_emit` now writes through
+        # `observability.operator_output.safe_print` (+1 `upi_link ->
+        # observability`) instead of a bare `print`. Every edge points inward at
+        # a layer-5 leaf / the operator-output seam; the alternative is keeping
+        # the copies that had already drifted (the UPI one only knew the
+        # `__Secure-` cookie prefix).
+        # 2026-12-23 (UPI stages split into gate_stages / tax_stages / redirect_stage):
+        # 679 -> 682 edges (+3), ordered_pairs 137 unchanged (no new pair types),
+        # mutual_pairs=6, minority_edges=11. The three stage slices are new sibling
+        # modules inside `upi_link/` importing `payment.pp_link_helpers` and
+        # `transport.endpoints` directly (tax +2 payment edges, redirect +1 transport).
+        # 2026-12-25 (registration Batch 5 convergence): 687 -> 681 edges (-6),
+        # ordered_pairs 137 -> 135 (-2), mutual_pairs 6 -> 4 (-2), minority_edges
+        # 11 -> 7 (-4). `auth_flow -> registration` lost all 3 edges (shared
+        # validate_email_otp moved to transport.http_utils; rate-limit cooldown
+        # state moved to transport.backoff; `_safe_int` local copy pinned by a
+        # parity test) and `browser -> registration_drivers` lost both `pool.py`
+        # imports (function-local provider-classified imports instead); the
+        # former also dropped an unused `account_creation -> codex.sentinel`
+        # module import. Both directory mutual pairs disappeared.
+        # 2026-12-31 (state-file convergence): 681 -> 685 edges (+4),
+        # ordered_pairs=135, mutual_pairs=4, minority_edges=7 unchanged,
+        # delayed_cross_dir_edges 350 -> 349 (-1). `proxy/state_file.py` moved
+        # to `kernel/state_file.py` (one owner for the temp-file + os.replace
+        # idiom, plus `atomic_write_bytes` / `update_state_file`) and the six
+        # hand-rolled copies (billing cursor, UPI identity ledger, UPI exit
+        # lease, config-usage cache, phone pool state, mailbox pool write-back,
+        # imported-session files) now import it. The four added module edges are
+        # the callers that had no kernel import to extend (`config.usage`,
+        # `accounts.account_import`, `mailbox.pool_writer`,
+        # `payment.upi_exit_lease`); `phone.pool`, `payment.pp_link_helpers` and
+        # `payment.upi_identity_store` reused an existing kernel import, and
+        # `proxy.health` / `proxy.stage_health` dropped an unused or now-covered
+        # `cross_process_gate` import, so the proxy pair stayed at 11. The two
+        # delayed edges the 2026-12-30 merge had added (`phone_proxy ->
+        # proxy.state_file`, `proxy.state_file -> kernel.cross_process_gate`)
+        # collapsed into one, which is the -1.
+        # 2026-12-31 (browser_flow split, P4): 685 -> 693 edges (+8),
+        # ordered_pairs=135, mutual_pairs=4, minority_edges=7 and
+        # delayed_cross_dir_edges=352 unchanged. `browser_flow/orchestrator.py`
+        # (2145 lines) split into `post_totp_session.py` (relogin + token
+        # refresh) and `result_assembly.py` (finalize + error mapping), with
+        # two-line forwarders left in orchestrator so every
+        # `patch.object(orchestrator, ...)` target still intercepts. The eight
+        # added statements are the moved bodies' own leaf imports
+        # (`registration_drivers -> registration` +7: chatgpt_bootstrap,
+        # outcome, progress, result, state; `-> mailbox` +1: router) which the
+        # single module used to declare once and three modules now need.
+        # 2026-12-31 (payment egress state census, P5): 693 -> 694 (+1).
+        # `payment/egress_state.py` aggregates the payment lane's four egress
+        # state stores for `scripts/proxy_census.py` and
+        # `scripts/proxy_health_prune.py`; it imports `proxy.stage_health` at
+        # module scope (`payment -> proxy` 2 -> 3) instead of re-reading the
+        # stage-health JSON shape.
+        # 2026-12-31 (protocol-payment alignment, 9 items): 694 -> 696 (+2).
+        # `payment/canary.py` imports `transport.endpoints` at module scope
+        # (`payment -> transport` 6 -> 7) and `store/checkpoints.py` imports
+        # `kernel.secret_envelope` (`store -> kernel` 8 -> 9). The five new
+        # payment modules (canary, card_source, checkout_variants, pricing_config,
+        # upgrade) are declared layer 4 in scripts/layer_manifest.json, which is
+        # what keeps their imports of the layer-4 payment siblings inward.
+        "total_module_edges": 696,
+        "ordered_pairs": 135,
+        "mutual_pairs": 4,
+        "minority_edges": 7,
         # 2026-10-21: 188 -> 190 when the provider ports seam (providers/ports.py)
         # took over the mailbox_pool_writer and desktop_ipc imports as delayed
         # ones. Before that, 190 -> 188 when store/connection.py stopped
@@ -735,7 +863,88 @@ def test_summary_facts_are_pinned():
         # module-scope pair.
         # 2026-12-08 (retire P1-18 otp_validate_email_otp_validate_flow): 307 -> 306
         # (-1) after removing `registration/otp_stages -> sentinel` delayed import.
-        "delayed_cross_dir_edges": 315,
+        # 2026-12-20 (P1-3 cycle break): 315 -> 316 (+1, reviewed increase).
+        # `transport.auth_headers <-> transport.tls_fingerprint` was a module-level
+        # cycle (dependency_graph: 1 -> 0). The session wrapper moved to its owner
+        # `tls_fingerprint.apply_to_session`, and `accounts/account_promotion.py`
+        # imports it inside `_promotion_http_session` so the frozen
+        # `accounts -> transport` module-level pair stays at 14; reason recorded in
+        # `scripts/delayed_import_reasons.json`.
+        # 2026-12-20 (deep-scan T4 / D8): 316 -> 317 (+1). `mailbox_vocab/
+        # quarantine.py` keeps the lazy `providers.mailbox_graph`/`mailbox_remail`
+        # imports (`provider` class, no reason needed) and `mailbox_vocab/
+        # mail_otp.py` imports `kernel.native_loader` at module scope; the one
+        # deferred edge is the `mailbox/mail_otp.py` shim lazily resolving
+        # `_`-prefixed names so it is not a private consumer of the watched hub.
+        # 2026-12-22 (desktop cooperative cancel): 317 -> 322 (+5, reviewed
+        # increase). `cli.py` starts the stdin cancel listener for `--desktop-ipc`
+        # children and wraps one registration CLI run (preflight + purchase +
+        # every batch round) in `cancel_scope`; `commands/registration.py`
+        # aborts its probe loop on cancel, and `commands/registration_at200.py`
+        # stops the replenishment loop before buying more mailboxes. All edges
+        # are function-local (`startup` class) and baseline/reason entries are
+        # updated.
+        # 2026-12-23 (upi_link re-registration): 322 -> 329 (+7). The re-added
+        # package keeps seven function-local cross-directory imports: three
+        # `payment/upi_* -> kernel` path/lock helpers, `upi_link/config.py`
+        # reaching `sms_tool.config` and `proxy.entry`, plus the provider-class
+        # `session -> sentinel` and `stripe -> browser.captcha_solver` seams.
+        # The five deferred edges carry reasons in
+        # `scripts/delayed_import_reasons.json`.
+        # 2026-12-23 (cross-process lock + cookie/env leaf convergence):
+        # 329 -> 331 (+2). `payment/upi_exit_lease.py` now takes its mutex from
+        # `kernel.cross_process_gate.cross_process_write_lock` (function-local,
+        # one lock owner) and `payment/routing.py` resolves the opt-in lease
+        # module at proxy-selection time; both carry reasons in
+        # `scripts/delayed_import_reasons.json`.
+        # 2026-12-23 (live UPI run follow-up): 331 -> 332 (+1).
+        # `commands/payment_links._upi_stored_auth_context` resolves the stored
+        # account row (device id + cookie header) for `--generate-upi-qr` inside
+        # the function, so the CLI import path stays free of the store (the
+        # pre-retirement CLI only accepted `--device-id`/`--session-token`).
+        # 2026-12-24: 332 -> 333 (+1). Post-2FA OAuth token refresh in browser
+        # finalize function-locally reuses accounts.account_recovery
+        # (relogin_chatgpt_email_account) so the frozen module-level pair is
+        # unchanged; reason recorded in delayed_import_reasons.json.
+        # 2026-12-25: 334 -> 340 (+6 distinct cross-dir delayed pairs, module
+        # edges 334 -> 340 in import-layer view). Pool factory/error types lazy
+        # loaded (provider-classified, 2 new edges), `http_utils -> codex.sentinel`
+        # lazy loaded (reasoned entry), plus function-local rate-limit/cooldown
+        # delegates in `concurrency.py` (same existing edge pair).
+        # 2026-12-29: 344 -> 347 (+3). Liveness import deadlock fix: the calling
+        # thread preloads what workers used to lazy-load concurrently --
+        # `recovery_batch -> registration_drivers` (+2: browser_flow and
+        # external_sessions), `account_recovery -> paypal` (+1: preload helper
+        # for paypal.proxy). Both are function-local and reasoned in
+        # delayed_import_reasons.json; the module-level graph is unchanged
+        # (lane_coupling still reports 6 outside payment importers). The 344th
+        # edge was the lazy `accounts.password_set` for opt-in
+        # password_step_otp_fallback.
+        # 2026-12-30: 347 -> 348 (+1). `account_recovery._relogin_otp_timeout`
+        # imports `mailbox.polling.default_otp_timeout_for_provider` inside the
+        # function so the relogin OTP poll is capped by the provider default
+        # instead of the 300 s relogin budget; a module-scope import would have
+        # raised the frozen `accounts -> mailbox` pair count instead.
+        # 2026-12-30 (later): 348 -> 350 (+2). Proxy-state merge: the phone probe
+        # cache writes through `proxy.state_file` (delayed: `phone -> proxy` is
+        # not a module-level pair) and that helper takes the cross-process lock
+        # lazily (delayed: `proxy -> kernel` was at its frozen 11).
+        # 2026-12-31 (batch probe convergence, P3): 349 -> 352 (+3) delayed,
+        # module-level counts unchanged. `store.account_payloads` is the one
+        # owner of the "load N accounts for a batch probe" loop (both
+        # promotion_batch and qualification_batch re-implemented it, and both
+        # had to remember the raw_json merge), and `cli_dispatch.
+        # drop_pool_member_explicit` is the one owner of "a --proxy the
+        # --proxy-pool already carries is not a pin". All three imports are
+        # function-local against targets those files already imported late
+        # (`..storage`, `..proxy.routing`), so no module-level pair grew.
+        # 2026-12-31 (protocol card payment CAPTCHA solving): 362 -> 363 (+1)
+        # delayed, module-level counts unchanged. `payment/protocol_pay_common.
+        # solve_passive_captcha` imports `browser.captcha_solver` inside the
+        # function (reason: ``provider``): the payment layer (layer 5) must not
+        # import the layer-4 browser adapter at module scope, and Playwright
+        # must not load on every payment import.
+        "delayed_cross_dir_edges": 363,
         # Imports under `if TYPE_CHECKING:` never run, so they are not runtime
         # edges. 1 here since 2026-10-23: `payment/link_manager.py` declares its
         # `pay_link` re-exports type-only (the module is not a package, so the

@@ -83,10 +83,9 @@ def run_bootstrap(workflow: RegistrationWorkflow) -> None:
     except Exception as exc:
         raise RegistrationAbort(f"bootstrap_transport:{exc}") from exc
     finally:
-        # ``_bootstrap`` runs two nested ``_run_stage`` calls whose own
-        # ``finally`` blocks close their entries and clear the shared
-        # ``_timing_open`` flag, so this outer row must be closed *by name*:
-        # by now the last entry is the identity stage, not this one.
+        # The sentinel and identity stages run from ``PROTOCOL_PIPELINE`` now, so
+        # this row is the only open one here; closing it by name keeps the
+        # 0-Bootstrap duration free of the two stages that follow.
         tock_named(r._tl(), "0-Bootstrap")
 
 
@@ -131,13 +130,19 @@ def bootstrap(workflow: RegistrationWorkflow) -> None:
     s.resume_checkpoint = (
         registration_checkpoint.load_resumable_checkpoint(workflow.persistence, s.username, workflow.config) or {}
     )
+    s.resume_checkpoint_loaded = True
     if not s.resume_checkpoint:
         workflow._persist_checkpoint("mailbox_ready")
     s.mailbox_service = _mailbox_service.MailboxService.create(config)
     chatgpt_cfg = config.get("chatgpt", {})
     s.auth_base = chatgpt_cfg.get("auth_base_url", endpoints.AUTH_BASE)
     s.chat_base = chatgpt_cfg.get("chat_base_url", endpoints.CHATGPT_BASE)
-    r.set_fingerprint_geo(_proxy_entry.infer_proxy_country(s.proxy))
+    # Prefer the country measured by the OpenAI-edge preflight.  Falling back
+    # to the credential template keeps offline/legacy callers working, but a
+    # live residential exit must not be rendered with the template's stale or
+    # empty region (for example BR egress + UTC/en-US).
+    measured_country = str(preflight.get("country_code") or "").strip().upper() if isinstance(preflight, dict) else ""
+    r.set_fingerprint_geo(measured_country or _proxy_entry.infer_proxy_country(s.proxy))
     workflow.machine.transition(RegistrationState.MAILBOX_READY)
     if s.resume_checkpoint:
         _emit(_LOGGER, "[*] Resumable post-create checkpoint found; skipping mailbox/OTP stages")
@@ -159,8 +164,6 @@ def bootstrap(workflow: RegistrationWorkflow) -> None:
     _emit(_LOGGER, "[*] Snapshotting mailbox (pre-OTP baseline)")
     r.snapshot_mailbox_message(s.mailbox, proxy=s.proxy)
     _emit(_LOGGER, "[*] ChatGPT Email Registration Started")
-    # Close 0-Bootstrap before the nested sentinel and identity stages so its
-    # duration and timing.total_seconds do not double-count those two stages.
-    tock_named(r._tl(), "0-Bootstrap")
-    workflow._run_stage(RegistrationState.SENTINEL, "0-Extract sentinel token", workflow.extract_sentinel)
-    workflow._run_stage(RegistrationState.IDENTITY_READY, "1-Prepare registration identity", workflow.prepare_identity)
+    # The sentinel and identity stages are the first two entries of
+    # ``registration.state.PROTOCOL_PIPELINE`` (2026-12-31): the pipeline is the
+    # one declared stage order, and bootstrap stops owning a second copy of it.

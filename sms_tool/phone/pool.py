@@ -15,7 +15,6 @@ from __future__ import annotations
 
 import json
 import logging
-import os
 import threading
 import time
 from dataclasses import dataclass, field
@@ -23,39 +22,13 @@ from pathlib import Path
 from typing import Any, Iterator, Optional
 
 from . import sms_providers
-from ..kernel.cross_process_gate import cross_process_write_lock
+from ..kernel.state_file import write_state_file
 from ..observability.operator_output import emit
 from .provider_lifecycle import _complete_provider_activation, _reset_provider_slot
 from .smsbower import DEFAULT_ENDPOINT, GHANA_COUNTRY_CODE, OPENAI_SERVICE_CODE, normalize_country, normalize_service
 from contextlib import contextmanager
 
 _LOGGER = logging.getLogger(__name__)
-
-
-def _atomic_write_text(path: Path, text: str) -> None:
-    """Write ``text`` to ``path`` atomically (temp file + os.replace).
-
-    A crash mid-write leaves the previous file intact, so a concurrent reader
-    (or the next process) never sees a torn JSON state. The temp file lives in
-    the same directory as ``path`` so os.replace is a rename on the same volume.
-    """
-    directory = path.parent
-    directory.mkdir(parents=True, exist_ok=True)
-    import tempfile
-
-    fd, tmp_name = tempfile.mkstemp(dir=directory, prefix=f".{path.stem}.", suffix=".tmp")
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(text)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(tmp_name, path)
-    except BaseException:
-        try:
-            os.unlink(tmp_name)
-        except OSError:
-            pass
-        raise
 
 
 def rental_handle_for(provider: str, activation) -> str:
@@ -103,6 +76,48 @@ class PhoneSlot:
     send_retry_delay_seconds: int = 0
     number_attempts: int = 3
     last_sms_code: str = ""
+    #: Preferred country rotation pool. Empty means "derive from ``country``"
+    #: (so legacy configs that set ``country`` to a string or list keep working).
+    countries: list[str] = field(default_factory=list)
+    #: Optional per-country ``max_price`` overrides, e.g. ``{"philippines": "0.08", "indonesia": "0.1"}``.
+    country_max_prices: dict[str, str] = field(default_factory=dict)
+    #: HTTP timeout in seconds for vendor API calls (getNumber / getStatus / cancel).
+    api_timeout: float = 15.0
+    #: Max acquisition attempts per country before moving on to the next country.
+    acquire_max_attempts: int = 10
+    #: Per-attempt backoff override on NO_NUMBERS / rate limit. ``-1`` = built-in backoff.
+    acquire_retry_delay_seconds: float = -1.0
+    #: Cap on ``fraud_guard`` buy-and-cancel retries so a flagged IP cannot burn balance forever.
+    max_fraud_guard_attempts: int = 12
+    #: Round-robin cursor across ``target_countries()`` (in-memory only).
+    country_cursor: int = 0
+    #: Active country of the current/persisted rental. Kept separate from the
+    #: ``country`` candidate pool so buying from country B never overwrites the
+    #: operator's candidate list for the next acquisition.
+    active_country: str = ""
+
+    def target_countries(self) -> list[str]:
+        raw: object = self.countries
+        if not raw:
+            raw = self.country if isinstance(self.country, (list, tuple)) else [self.country]
+        if isinstance(raw, str) and "," in raw:
+            raw = raw.split(",")
+        if not isinstance(raw, (list, tuple)):
+            raw = [raw]
+        out: list[str] = []
+        for item in raw:
+            code = normalize_country(str(item or "").strip())
+            if code and code not in out:
+                out.append(code)
+        return out or [GHANA_COUNTRY_CODE]
+
+    def max_price_for_country(self, country: str) -> str:
+        override = str((self.country_max_prices or {}).get(normalize_country(country), "") or "").strip()
+        return override or str(self.max_price or "").strip()
+
+    def primary_country(self) -> str:
+        """The country code for proxy/region matching of the current rental."""
+        return self.active_country or str(self.target_countries()[0])
 
     @property
     def is_exhausted(self) -> bool:
@@ -190,12 +205,11 @@ class PhonePool:
             "updated_at": int(time.time()),
         }
         path = Path(self.state_file)
-        # Serialise across processes: two backend processes must not interleave
-        # writes, or the same phone number can be handed to two accounts.
-        # _atomic_write_text guarantees a reader never sees a half-written file.
-        lock_path = path.with_name(f"{path.name}.lock")
-        with cross_process_write_lock(lock_path):
-            _atomic_write_text(path, json.dumps(state, ensure_ascii=False, indent=2))
+        # The shared writer serialises across processes (two backend processes
+        # must not interleave writes, or the same phone number can be handed to
+        # two accounts) and replaces atomically, so a reader never sees a
+        # half-written file.
+        write_state_file(path, state, ensure_ascii=False, indent=2)
 
     def load_state(self):
         if not self.state_file:
@@ -225,6 +239,7 @@ class PhonePool:
                 continue
             if saved.get("phone"):
                 phone.phone = str(saved.get("phone") or "")
+                phone.active_country = str(saved.get("country") or "") or phone.active_country
             phone.activation_id = str(saved.get("activation_id") or "")
             phone.reuse_count = int(saved.get("reuse_count") or 0)
             phone.last_used_at = int(saved.get("last_used_at") or 0)
@@ -275,6 +290,21 @@ class PhonePool:
             self.save_state()
         return reset_count
 
+    def retire_rental_and_advance(self, phone: PhoneSlot, *, rotate_country: bool = False) -> None:
+        """Retire a failed rental so the next attempt buys a fresh number cleanly.
+
+        Keeps the ``country`` candidate pool intact and advances ``country_cursor``
+        to the next preferred country on fraud/quality rejections.
+        """
+        targets = phone.target_countries()
+        target = phone.primary_country()
+        if rotate_country and targets and target in targets:
+            phone.country_cursor = (targets.index(target) + 1) % len(targets)
+        _reset_provider_slot(phone)
+        phone.active_country = ""
+        phone.reuse_count = max(1, int(phone.max_reuse_count or 1))
+        self.save_state()
+
 
 def _state_for_phone(phone: PhoneSlot) -> dict:
     return {
@@ -283,7 +313,7 @@ def _state_for_phone(phone: PhoneSlot) -> dict:
         "provider": phone.provider,
         "endpoint": phone.endpoint,
         "service": phone.service,
-        "country": phone.country,
+        "country": phone.active_country or phone.primary_country(),
         "min_price": phone.min_price,
         "max_price": phone.max_price,
         "target_price": phone.target_price,
@@ -321,7 +351,7 @@ def _saved_state_matches_slot(phone: PhoneSlot, saved: dict) -> bool:
     saved_provider_ids = str(saved.get("provider_ids") or "").strip()
     return (
         (not saved_service or normalize_service(saved_service) == normalize_service(phone.service))
-        and (not saved_country or normalize_country(saved_country) == normalize_country(str(phone.country or "")))
+        and (not saved_country or normalize_country(saved_country) in phone.target_countries())
         and (not saved_min_price or saved_min_price == str(phone.min_price or "").strip())
         and (not saved_max_price or saved_max_price == str(phone.max_price or "").strip())
         and (not saved_provider_ids or saved_provider_ids == str(phone.provider_ids or "").strip())

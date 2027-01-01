@@ -45,6 +45,7 @@
     "skip_registered_mailboxes": true,
     "preflight_login_page": "browser",
     "proxy_scheme_fallback": "auto",
+    "preflight_cache_ttl_seconds": 300,
     "deprioritize_base_conflicts": true,
     "edge_challenge_discrimination": true,
     "edge_challenge_rotate_exit": false,
@@ -72,6 +73,8 @@
     "protocol_proxy_pool_bridge": false,
     "reference_lane": false,
     "browser_headless": true,
+    "preflight_timeout_seconds": 8,
+    "preflight_max_consecutive_failures_per_host": "auto",
     "browser_data_saver": {
       "enabled": false,
       "blocked_proxy_hosts": [
@@ -90,6 +93,8 @@
     "browser_worker_limit": 0,
     "browser_locale": "en-US",
     "browser_timezone": "America/New_York",
+    "browser_post_2fa_relogin": "if_revoked",
+    "browser_prefer_password_mode": false,
     "post_registration_dwell_seconds_range": "18,45",
     "chatgpt_bootstrap": {
       "enabled": false,
@@ -158,6 +163,23 @@
         "disable_content_sandbox": true,
         "keep_browser_open": false,
         "start_url": "https://chatgpt.com/auth/login"
+      },
+      "browser302": {
+        "api_base": "https://app.browser302.com",
+        "api_key": "",
+        "country": "US",
+        "platform": "general",
+        "group": "gpt-reg",
+        "isolate_group_per_session": true,
+        "fingerprint": {},
+        "proxy_mode": "residential",
+        "user_agent": "native",
+        "humanize_mode": "",
+        "use_lane_proxy": true,
+        "keep_browser_open": false,
+        "delete_session_after_run": true,
+        "playwright_stealth": false,
+        "start_url": "https://chatgpt.com/auth/login"
       }
     },
     "password_random_length": 12,
@@ -175,6 +197,7 @@
     "batch_circuit_breaker_enabled": true,
     "batch_circuit_breaker_threshold": 3,
     "stage_concurrency": {
+      "browser_slot": 4,
       "auth": 1,
       "network": 4,
       "at_probe": 4
@@ -203,7 +226,8 @@
       "max_uses_per_process": 10,
       "recycle_on_error": true,
       "max_total_rss_mb": 0
-    }
+    },
+    "password_step_otp_fallback": false
   },
   "email_registration": {
     "registration_mode": "passwordless",
@@ -624,7 +648,7 @@
   "codex_oauth": {
     "allow_passwordless_takeover": false,
     "browser_style_send_otp": true,
-    "password_first_relogin": false,
+    "password_first_relogin": true,
     "auto_phone_verification": false
   },
   "phone_reuse": {
@@ -648,6 +672,12 @@
       "sms_timeout": 120,
       "sms_poll_interval": 5,
       "number_attempts": 3,
+      "countries": [],
+      "country_max_prices": {},
+      "api_timeout": 15,
+      "acquire_max_attempts": 10,
+      "acquire_retry_delay_seconds": -1,
+      "max_fraud_guard_attempts": 0,
       "send_cooldown_seconds": 45,
       "send_retry_attempts": 3,
       "send_retry_delay_seconds": 45

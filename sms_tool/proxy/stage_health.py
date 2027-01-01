@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
 import threading
 import time
 from collections.abc import Iterable, Mapping
@@ -19,8 +18,8 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
-from ..kernel.cross_process_gate import cross_process_write_lock
 from ..kernel.native_loader import load_native_module
+from ..kernel.state_file import write_state_file
 from .entry import (
     normalize_proxy_url,
     redact_proxy_url as _canon_redact_proxy_url,
@@ -31,14 +30,6 @@ _NATIVE_STAGE_PROXY_KEY = load_native_module(
     "sms-kernel-rs", "sms_kernel_rs.stage_proxy_key", "RUST_ANYTHING_UNIT_STAGE_PROXY_KEY"
 )
 _NATIVE_PROXY_KEY = getattr(_NATIVE_STAGE_PROXY_KEY, "proxy_key", None) if _NATIVE_STAGE_PROXY_KEY is not None else None
-_NATIVE_PAYPAL_PROXY_RANK = load_native_module(
-    "sms-payment-rs", "sms_payment_rs.paypal_proxy_rank", "RUST_ANYTHING_UNIT_PAYPAL_PROXY_RANK"
-)
-_NATIVE_RANK_STAGE_PROXIES_JSON = (
-    getattr(_NATIVE_PAYPAL_PROXY_RANK, "rank_stage_proxies_json", None)
-    if _NATIVE_PAYPAL_PROXY_RANK is not None
-    else None
-)
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
 
@@ -66,6 +57,49 @@ def proxy_key(proxy: str) -> str:
     if not value:
         return "direct"
     return hashlib.sha256(value.encode("utf-8", errors="ignore")).hexdigest()[:24]
+
+
+#: Stage/probe rows untouched for longer than this are dropped on the next write.
+#: The failure cooldown is minutes, so a week-old row carries no decision — but
+#: without a prune ``paypal_proxy_state.json`` only ever grows (101 probe rows /
+#: 92 KB on 2026-12-30, never trimmed). Mirrors ``proxy/health.py``'s 7-day TTL.
+_STALE_ROW_TTL_SECONDS = 7 * 86_400
+
+
+def _prune_stale_entries(data: dict[str, Any], *, now: int | None = None) -> int:
+    """Drop stage rows and cached probes untouched for ``_STALE_ROW_TTL_SECONDS``."""
+    cutoff = (int(time.time()) if now is None else int(now)) - _STALE_ROW_TTL_SECONDS
+    removed = 0
+    probes = data.get("probes")
+    if isinstance(probes, dict):
+        stale = [
+            key
+            for key, row in probes.items()
+            if not isinstance(row, Mapping) or int(row.get("checked_at") or 0) <= cutoff
+        ]
+        for key in stale:
+            probes.pop(key, None)
+            removed += 1
+    stages = data.get("stages")
+    if isinstance(stages, dict):
+        for group in stages.values():
+            if not isinstance(group, dict):
+                continue
+            stale = [
+                key
+                for key, row in group.items()
+                if not isinstance(row, Mapping)
+                or max(
+                    int(row.get("last_success") or 0),
+                    int(row.get("last_fail") or 0),
+                    int(row.get("zero_checked_at") or 0),
+                )
+                <= cutoff
+            ]
+            for key in stale:
+                group.pop(key, None)
+                removed += 1
+    return removed
 
 
 class StageProxyState:
@@ -117,13 +151,33 @@ class StageProxyState:
             return
         with self._lock:
             data = self._load()
+            _prune_stale_entries(data)
             self.path.parent.mkdir(parents=True, exist_ok=True)
             serialized = json.dumps(data, ensure_ascii=True, indent=2, sort_keys=True)
-            temp = self.path.with_name(f".{self.path.name}.{os.getpid()}.tmp")
-            temp.write_text(serialized, encoding="utf-8")
-            with cross_process_write_lock(self.path.with_name(f"{self.path.name}.lock")):
-                os.replace(temp, self.path)
+            write_state_file(self.path, data, ensure_ascii=True, indent=2, sort_keys=True)
             self._raw_json = serialized
+
+    def snapshot(self) -> dict[str, int]:
+        """Credential-free row counts for the operator census (never the rows)."""
+        data = self._load()
+        stages = data.get("stages") or {}
+        return {
+            "stage_rows": sum(len(group) for group in stages.values() if isinstance(group, Mapping)),
+            "pair_rows": len(data.get("pairs") or {}),
+            "probe_rows": len(data.get("probes") or {}),
+        }
+
+    def prune(self) -> int:
+        """Apply the 7-day stale-row prune now; returns rows removed."""
+        if not self.enabled:
+            return 0
+        with self._lock:
+            before = self.snapshot()
+            data = self._load()
+            _prune_stale_entries(data)
+            self._save()
+            after = self.snapshot()
+        return sum(before[key] - after[key] for key in before)
 
     def _record(self, stage: str, proxy: str) -> dict[str, Any]:
         self._raw_json = None
@@ -401,32 +455,6 @@ def rank_stage_proxies_json(
     zero_cache_ttl_seconds: int = 1800,
 ) -> list[str]:
     """Batch-rank stage proxies directly from serialized ``paypal_proxy_state.json``."""
-    if (
-        _NATIVE_RANK_STAGE_PROXIES_JSON is not None
-        and isinstance(state_json, str)
-        and isinstance(stage, str)
-        and isinstance(proxies, list)
-        and all(isinstance(p, str) for p in proxies)
-        and isinstance(country, str)
-        and isinstance(checkout_proxy, str)
-        and isinstance(now, int)
-        and isinstance(fail_skip_after, int)
-        and isinstance(fail_cooldown_seconds, int)
-        and isinstance(zero_cache_ttl_seconds, int)
-    ):
-        return list(
-            _NATIVE_RANK_STAGE_PROXIES_JSON(
-                state_json,
-                stage,
-                proxies,
-                country,
-                checkout_proxy,
-                now,
-                fail_skip_after,
-                fail_cooldown_seconds,
-                zero_cache_ttl_seconds,
-            )
-        )
     try:
         parsed = json.loads(state_json)
         data: Mapping[str, Any] = parsed if isinstance(parsed, Mapping) else {}

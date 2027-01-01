@@ -9,6 +9,7 @@ import uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any, Callable
+from collections.abc import Mapping
 
 from ..store.account_seed import load_account_seed
 from ..config import CFG
@@ -103,108 +104,18 @@ def load_payment_matrix(value: Any = None) -> list[dict[str, Any]]:
     return cells
 
 
-def run_payment_batch(
-    emails: list[str],
+def _batch_emit_factory(
     *,
-    payment_method: str,
-    workers: int = 1,
-    batch_id: str = "",
-    proxy: Any = None,
-    payment_kwargs: dict[str, Any] | None = None,
-    jit_refresh: bool = True,
-    probe_only: bool = False,
-    matrix: Any = None,
-    canary: int = 0,
-    retries: int = 3,
-    timeout: int = 30,
-    progress: Callable[[dict[str, Any]], None] | None = None,
-    access_tokens: dict[str, str] | None = None,
-    resume_checkpoint: bool | None = None,
-) -> dict[str, Any]:
-    method = normalize_payment_method(payment_method)
-    # The desktop and CLI pass an explicit boolean.  Keep direct Python callers
-    # that predate the flag source-compatible by treating an omitted value with
-    # a caller-supplied batch ID as an explicit resume request.
-    if resume_checkpoint is None:
-        resume_checkpoint = bool(str(batch_id or "").strip())
-    if not method:
-        raise ValueError(f"unsupported payment method: {payment_method}")
-    definition = PAYMENT_METHODS[method]
-    offline_error = offline_method_error(method, probe_only=probe_only)
-    if offline_error is not None:
-        raise offline_error
-    if not probe_only and not definition.batch_enabled:
-        raise ValueError(f"payment method is not enabled for batch execution: {method}")
-    if definition.release_tier == "canary" and not probe_only and not canary:
-        raise ValueError(f"payment method requires an explicit canary batch: {method}")
-    selected = _unique_emails(emails)
-    if canary:
-        selected = selected[: max(1, int(canary))]
-    started = time.time()
-    batch_id = _safe_batch_id(batch_id) or f"{method}_{time.strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
-    cells = load_payment_matrix(matrix)
-    _protocol_cfg_raw: Any = CFG.get("protocol_payments")
-    protocol_cfg: dict[str, Any] = _protocol_cfg_raw if isinstance(_protocol_cfg_raw, dict) else {}
-    _batch_raw: Any = protocol_cfg.get("batch")
-    batch_cfg: dict[str, Any] = _batch_raw if isinstance(_batch_raw, dict) else {}
-    if not canary and not probe_only:
-        paused = _active_canary_pause(batch_cfg, method)
-        if paused:
-            raise RuntimeError(f"payment_batch_paused_by_canary:{paused.get('reason') or 'protocol_profile_failed'}")
-    _method_caps_raw: Any = batch_cfg.get("method_workers")
-    method_caps: dict[str, Any] = _method_caps_raw if isinstance(_method_caps_raw, dict) else {}
-    default_cap = 2 if method in {"momo", "kakao"} else 4
-    cap = max(1, int(method_caps.get(method) or default_cap))
-    max_workers = max(1, min(int(workers or 1), cap, len(selected) or 1))
-    retry_count = max(0, min(int(retries or 0), 5))
-    base_kwargs = dict(payment_kwargs or {})
-    base_kwargs = apply_configured_stage_pools(
-        base_kwargs, protocol_config=protocol_cfg, legacy_config=CFG, method=method, proxy=proxy
-    )
-    run_signature = _batch_run_signature(
-        method=method,
-        probe_only=probe_only,
-        jit_refresh=jit_refresh,
-        matrix=cells,
-        payment_kwargs=base_kwargs,
-        proxy=proxy,
-        retries=retry_count,
-    )
-    report_path = _report_path(batch_id, probe_only=probe_only)
-    report_path.parent.mkdir(parents=True, exist_ok=True)
-    event_path = _event_path(batch_id, probe_only=probe_only)
-    checkpoint_lock = threading.Lock()
-    event_lock = threading.Lock()
-    process_gate = CrossProcessSemaphore(
-        f"payment-batch-{batch_id}",
-        1,
-        base_dir=runtime_file(CFG, "payment_batch_locks"),
-    )
-    try:
-        process_gate.acquire(timeout=30)
-    except GateTimeoutError as exc:
-        raise RuntimeError("payment batch is already running") from exc
-    try:
-        existing = _load_checkpoint(report_path, method, run_signature) if resume_checkpoint else {}
-    except Exception:
-        process_gate.release()
-        raise
-    try:
-        existing_by_ref = {
-            str(row.get("account_ref") or ""): row
-            for row in (existing.get("results") or [])
-            if (isinstance(row, dict) and row.get("account_ref") and _checkpoint_row_resumable(row))
-        }
-        ordered: list[dict[str, Any] | None] = [existing_by_ref.get(_account_ref(email)) for email in selected]
-        pending = [(index, email) for index, email in enumerate(selected) if ordered[index] is None]
-        if existing and resume_checkpoint:
-            _replay_events(event_path, run_signature, progress)
-        else:
-            _reset_event_log(event_path)
-    except Exception:
-        process_gate.release()
-        raise
-    stage_state: dict[str, dict[str, Any]] = {}
+    batch_id: str,
+    method: str,
+    probe_only: bool,
+    event_path: Path,
+    run_signature: str,
+    event_lock: threading.Lock,
+    progress: Callable[[dict[str, Any]], None] | None,
+    stage_state: dict[str, dict[str, Any]],
+):
+    """Build the per-account stage emitter (timings + event log + progress)."""
 
     def emit(account_ref: str, stage: str, status: str = "running", **extra: Any) -> None:
         now_mono = time.monotonic()
@@ -241,6 +152,26 @@ def run_payment_batch(
         if progress is not None:
             progress(event)
 
+    return emit
+
+
+def _batch_checkpoint_factory(
+    *,
+    batch_id: str,
+    method: str,
+    started: float,
+    max_workers: int,
+    probe_only: bool,
+    selected: list[str],
+    ordered: list[dict[str, Any] | None],
+    pending: list[tuple[int, str]],
+    cells: list[dict[str, Any]],
+    report_path: Path,
+    run_signature: str,
+    resume_checkpoint: bool,
+    checkpoint_lock: threading.Lock,
+):
+    """Build the throttled checkpoint writer (terminal states always persist)."""
     last_checkpoint_write = [0.0]
 
     def checkpoint(status: str, *, force: bool = False) -> dict[str, Any]:
@@ -272,6 +203,175 @@ def run_payment_batch(
             _write_checkpoint(report_path, report)
         return report
 
+    return checkpoint
+
+
+def _validate_batch_method(payment_method: str, *, probe_only: bool, canary: int) -> str:
+    """Reject a method the batch lane may not run (unknown / offline / canary-only)."""
+    method = normalize_payment_method(payment_method)
+    if not method:
+        raise ValueError(f"unsupported payment method: {payment_method}")
+    definition = PAYMENT_METHODS[method]
+    offline_error = offline_method_error(method, probe_only=probe_only)
+    if offline_error is not None:
+        raise offline_error
+    if not probe_only and not definition.batch_enabled:
+        raise ValueError(f"payment method is not enabled for batch execution: {method}")
+    if definition.release_tier == "canary" and not probe_only and not canary:
+        raise ValueError(f"payment method requires an explicit canary batch: {method}")
+    return method
+
+
+def _batch_worker_cap(batch_cfg: Mapping[str, Any], method: str, workers: Any, selected_count: int) -> int:
+    """Concurrency for this batch: caller cap, per-method cap from config, row count."""
+    _method_caps_raw: Any = batch_cfg.get("method_workers")
+    method_caps: dict[str, Any] = _method_caps_raw if isinstance(_method_caps_raw, dict) else {}
+    default_cap = 2 if method in {"momo", "kakao"} else 4
+    cap = max(1, int(method_caps.get(method) or default_cap))
+    return max(1, min(int(workers or 1), cap, selected_count or 1))
+
+
+def _resolve_batch_signature(
+    *,
+    method: str,
+    probe_only: bool,
+    jit_refresh: bool,
+    cells: Any,
+    payment_kwargs: dict[str, Any] | None,
+    protocol_cfg: Mapping[str, Any],
+    proxy: Any,
+    retries: int,
+) -> tuple[dict[str, Any], str]:
+    """Configured stage pools applied to the caller kwargs, plus the resume signature."""
+    base_kwargs = dict(payment_kwargs or {})
+    base_kwargs = apply_configured_stage_pools(
+        base_kwargs, protocol_config=protocol_cfg, legacy_config=CFG, method=method, proxy=proxy
+    )
+    signature = _batch_run_signature(
+        method=method,
+        probe_only=probe_only,
+        jit_refresh=jit_refresh,
+        matrix=cells,
+        payment_kwargs=base_kwargs,
+        proxy=proxy,
+        retries=retries,
+    )
+    return base_kwargs, signature
+
+
+def _acquire_batch_gate(batch_id: str) -> CrossProcessSemaphore:
+    """Take the one-per-batch cross-process gate, or fail with the documented error."""
+    gate = CrossProcessSemaphore(
+        f"payment-batch-{batch_id}",
+        1,
+        base_dir=runtime_file(CFG, "payment_batch_locks"),
+    )
+    try:
+        gate.acquire(timeout=30)
+    except GateTimeoutError as exc:
+        raise RuntimeError("payment batch is already running") from exc
+    return gate
+
+
+def run_payment_batch(
+    emails: list[str],
+    *,
+    payment_method: str,
+    workers: int = 1,
+    batch_id: str = "",
+    proxy: Any = None,
+    payment_kwargs: dict[str, Any] | None = None,
+    jit_refresh: bool = True,
+    probe_only: bool = False,
+    matrix: Any = None,
+    canary: int = 0,
+    retries: int = 3,
+    timeout: int = 30,
+    progress: Callable[[dict[str, Any]], None] | None = None,
+    access_tokens: dict[str, str] | None = None,
+    resume_checkpoint: bool | None = None,
+) -> dict[str, Any]:
+    if resume_checkpoint is None:
+        resume_checkpoint = bool(str(batch_id or "").strip())
+    method = _validate_batch_method(payment_method, probe_only=probe_only, canary=canary)
+    selected = _unique_emails(emails)
+    if canary:
+        selected = selected[: max(1, int(canary))]
+    started = time.time()
+    batch_id = _safe_batch_id(batch_id) or f"{method}_{time.strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
+    cells = load_payment_matrix(matrix)
+    _protocol_cfg_raw: Any = CFG.get("protocol_payments")
+    protocol_cfg: dict[str, Any] = _protocol_cfg_raw if isinstance(_protocol_cfg_raw, dict) else {}
+    _batch_raw: Any = protocol_cfg.get("batch")
+    batch_cfg: dict[str, Any] = _batch_raw if isinstance(_batch_raw, dict) else {}
+    if not canary and not probe_only:
+        paused = _active_canary_pause(batch_cfg, method)
+        if paused:
+            raise RuntimeError(f"payment_batch_paused_by_canary:{paused.get('reason') or 'protocol_profile_failed'}")
+    max_workers = _batch_worker_cap(batch_cfg, method, workers, len(selected))
+    retry_count = max(0, min(int(retries or 0), 5))
+    base_kwargs, run_signature = _resolve_batch_signature(
+        method=method,
+        probe_only=probe_only,
+        jit_refresh=jit_refresh,
+        cells=cells,
+        payment_kwargs=payment_kwargs,
+        protocol_cfg=protocol_cfg,
+        proxy=proxy,
+        retries=retry_count,
+    )
+    report_path = _report_path(batch_id, probe_only=probe_only)
+    report_path.parent.mkdir(parents=True, exist_ok=True)
+    event_path = _event_path(batch_id, probe_only=probe_only)
+    checkpoint_lock = threading.Lock()
+    event_lock = threading.Lock()
+    process_gate = _acquire_batch_gate(batch_id)
+    try:
+        existing = _load_checkpoint(report_path, method, run_signature) if resume_checkpoint else {}
+    except Exception:
+        process_gate.release()
+        raise
+    try:
+        existing_by_ref = {
+            str(row.get("account_ref") or ""): row
+            for row in (existing.get("results") or [])
+            if (isinstance(row, dict) and row.get("account_ref") and _checkpoint_row_resumable(row))
+        }
+        ordered: list[dict[str, Any] | None] = [existing_by_ref.get(_account_ref(email)) for email in selected]
+        pending = [(index, email) for index, email in enumerate(selected) if ordered[index] is None]
+        if existing and resume_checkpoint:
+            _replay_events(event_path, run_signature, progress)
+        else:
+            _reset_event_log(event_path)
+    except Exception:
+        process_gate.release()
+        raise
+    stage_state: dict[str, dict[str, Any]] = {}
+    emit = _batch_emit_factory(
+        batch_id=batch_id,
+        method=method,
+        probe_only=probe_only,
+        event_path=event_path,
+        run_signature=run_signature,
+        event_lock=event_lock,
+        progress=progress,
+        stage_state=stage_state,
+    )
+    checkpoint = _batch_checkpoint_factory(
+        batch_id=batch_id,
+        method=method,
+        started=started,
+        max_workers=max_workers,
+        probe_only=probe_only,
+        selected=selected,
+        ordered=ordered,
+        pending=pending,
+        cells=cells,
+        report_path=report_path,
+        run_signature=run_signature,
+        resume_checkpoint=resume_checkpoint,
+        checkpoint_lock=checkpoint_lock,
+    )
     try:
         if pending:
             checkpoint("running", force=True)

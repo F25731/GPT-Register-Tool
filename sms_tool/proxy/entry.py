@@ -809,6 +809,25 @@ def infer_proxy_country(proxy: str) -> str:
     return infer_region(entry.url if entry is not None else value)
 
 
+def resolve_registration_country(
+    proxy: str | None,
+    *,
+    measured_country: str = "",
+    affinity_country: str = "",
+) -> str:
+    """Registration country column: measured exit geo first, credential tag last.
+
+    Sticky-session gateways like Proxy302 encode only ``-session-xxx`` with no
+    ``country-XX`` tag, so ``infer_proxy_country`` alone yields ``""`` and the
+    desktop 注册区 column stays blank despite measured exit geo being present.
+    """
+    for candidate in (measured_country, affinity_country):
+        code = str(candidate or "").strip().upper()
+        if len(code) == 2 and code.isalpha():
+            return code
+    return infer_proxy_country(proxy or "") or ""
+
+
 def load_proxy_pool(
     config: Mapping[str, Any] | None = None,
     *,
@@ -946,7 +965,7 @@ def proxy_endpoints_batch(raw: Iterable[Any]) -> tuple[list[str], list[str]]:
 
 
 def parse_proxy_list(raw: Iterable[Any], default_scheme: str = "http") -> list[ProxyEntry]:
-    """Parse an iterable of proxy strings into entries (dedup by endpoint)."""
+    """Parse an iterable of proxy strings into entries (dedup by full credential)."""
     if _NATIVE_PARSE_PROXY_LIST is not None and isinstance(default_scheme, str):
         items = list(raw or [])
         if all(item is None or isinstance(item, str) for item in items):
@@ -954,12 +973,16 @@ def parse_proxy_list(raw: Iterable[Any], default_scheme: str = "http") -> list[P
                 ProxyEntry(*row) for row in _NATIVE_PARSE_PROXY_LIST([item or "" for item in items], default_scheme)
             ]
     entries: list[ProxyEntry] = []
-    seen: set[tuple[str, str, int, str]] = set()
+    # The password is part of the key: providers like Kookeey/IPRoyal carry the
+    # sticky session id in it (``pass-US-sid123-5m``), so keying on
+    # (scheme, host, port, username) collapsed an N-session pool into one exit
+    # (2026-12-28 scan X1). Mirrors ``normalize_proxy_url_batch``'s full-URL dedup.
+    seen: set[tuple[str, str, int, str, str]] = set()
     for item in raw or []:
         entry = parse_proxy(item, default_scheme=default_scheme)
         if entry is None:
             continue
-        key = (entry.scheme, entry.host, entry.port, entry.username)
+        key = (entry.scheme, entry.host, entry.port, entry.username, entry.password)
         if key in seen:
             continue
         seen.add(key)

@@ -4,6 +4,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 
+use pyo3::exceptions::PyAttributeError;
 use pyo3::intern;
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyDict, PyFloat, PyInt, PyList, PyString};
@@ -229,6 +230,7 @@ fn summarize_registration_funnel(
     let k_identity_context = intern!(py, "identity_context");
     let k_auth_fp = intern!(py, "auth_fingerprint_profile");
     let k_fp_key = intern!(py, "fingerprint_key");
+    let k_browser_fp = intern!(py, "browser_fingerprint_profile");
     let k_device_id = intern!(py, "device_id");
     let k_device_identity = intern!(py, "device_identity");
     let k_reused = intern!(py, "reused");
@@ -310,10 +312,16 @@ fn summarize_registration_funnel(
             let fp = str_trimmed_cow(&fp_val);
             let dev = str_trimmed_cow(&dev_val);
             let (saved_fp_val, saved_dev_val) = if let Some(ref ident) = identity_opt {
-                (
-                    map_get(ident, k_fp_key, k_get),
-                    map_get(ident, k_device_id, k_get),
-                )
+                // Browser drivers store the matching profile in
+                // ``browser_fingerprint_profile``; ``fingerprint_key`` is the
+                // unrelated protocol-pool key.
+                let browser_fp = map_get(ident, k_browser_fp, k_get);
+                let saved_fp = if str_trimmed_cow(&browser_fp).is_empty() {
+                    map_get(ident, k_fp_key, k_get)
+                } else {
+                    browser_fp
+                };
+                (saved_fp, map_get(ident, k_device_id, k_get))
             } else {
                 (None, None)
             };
@@ -591,6 +599,20 @@ fn combine_registration_funnels(py: Python<'_>, funnels: &Bound<'_, PyAny>) -> P
 
     for row_res in funnels.try_iter()? {
         let row = row_res?;
+        // Python's ``row.get(...)`` raises AttributeError when an element of
+        // ``funnels`` is not a mapping (e.g. ``combine_registration_funnels("x")``).
+        // ``map_get`` swallows that error, so the strictness has to be explicit
+        // (uncovered by the 2026-12-20 recorded-case expansion).
+        if !is_mapping(&row, &mapping_abc) {
+            let type_name = row
+                .get_type()
+                .name()
+                .map(|n| n.to_string())
+                .unwrap_or_else(|_| "object".to_string());
+            return Err(PyAttributeError::new_err(format!(
+                "'{type_name}' object has no attribute 'get'"
+            )));
+        }
         attempted += py_int_or_zero(map_get(&row, k_attempted, k_get))?;
         registered += py_int_or_zero(map_get(&row, k_registered, k_get))?;
         unreported += py_int_or_zero(map_get(&row, k_unreported, k_get))?;

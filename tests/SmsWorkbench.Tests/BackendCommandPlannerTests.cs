@@ -321,14 +321,14 @@ public sealed class BackendCommandPlannerTests
         Assert.Contains("--quota-relogin-timeout", plan.Arguments);
         Assert.Contains("300", plan.Arguments);
         Assert.Contains("--quota-batch-timeout", plan.Arguments);
-        Assert.Contains("1680", plan.Arguments);
+        Assert.Contains("2400", plan.Arguments);
         Assert.Contains("--quota-account-timeout", plan.Arguments);
         Assert.Contains("120", plan.Arguments);
         Assert.Single(plan.Arguments, a => a == "--quota-batch-timeout");
         Assert.Single(plan.Arguments, a => a == "--quota-account-timeout");
         Assert.Contains("--desktop-ipc", plan.Arguments);
-        // Recovery must outlive the widened 1680s batch deadline.
-        Assert.Equal(30 * 60 * 1000, plan.TimeoutMilliseconds);
+        // Recovery must outlive the widened 2400s batch deadline.
+        Assert.Equal(45 * 60 * 1000, plan.TimeoutMilliseconds);
     }
 
     [Fact]
@@ -346,7 +346,7 @@ public sealed class BackendCommandPlannerTests
         var args = plan.Arguments.ToList();
         Assert.Single(args, a => a == "--quota-batch-timeout");
         Assert.Single(args, a => a == "--quota-account-timeout");
-        Assert.Equal("1680", args[args.IndexOf("--quota-batch-timeout") + 1]);
+        Assert.Equal("2400", args[args.IndexOf("--quota-batch-timeout") + 1]);
         // The per-account figure still bounds the probe phase only.
         Assert.Equal("120", args[args.IndexOf("--quota-account-timeout") + 1]);
     }
@@ -826,5 +826,67 @@ public sealed class BackendCommandPlannerTests
         Assert.Contains("--payment-method-id", pmPlan.Arguments);
         Assert.Contains("pm_test_123", pmPlan.Arguments);
         Assert.DoesNotContain("GPT_CARD_JSON", pmPlan.Environment.Keys);
+    }
+
+    [Fact]
+    public void CreateProtocolCardPayment_EmptyPublishableKey_IsOmittedForTheBackendDefault()
+    {
+        var plan = BackendCommandPlanner.CreateProtocolCardPayment(
+            checkoutUrl: "https://checkout.example.test/c/pay/cs_live_1",
+            publishableKey: "",
+            quoteOnly: true);
+
+        Assert.DoesNotContain("--stripe-publishable-key", plan.Arguments);
+    }
+
+    [Fact]
+    public void CreateProtocolCardCheckoutLink_CarriesPlanPromoCountryAndAccount()
+    {
+        var plan = BackendCommandPlanner.CreateProtocolCardCheckoutLink(
+            plan: "pro_lite",
+            promo: true,
+            billingCountry: "jp",
+            proxy: "http://user:pass@proxy.example:8080",
+            email: "alice@example.com",
+            sessionFile: "C:\\sessions\\alice.json",
+            timeoutSeconds: 45);
+
+        Assert.Equal("协议卡付·生成结账链接", plan.TaskName);
+        Assert.Contains("--create-plan-checkout", plan.Arguments);
+        Assert.Contains("pro_lite", plan.Arguments);
+        Assert.Contains("--plan-promo", plan.Arguments);
+        Assert.Contains("--checkout-country", plan.Arguments);
+        Assert.Contains("JP", plan.Arguments);
+        Assert.Contains("--email", plan.Arguments);
+        Assert.Contains("--session-file", plan.Arguments);
+
+        var plain = BackendCommandPlanner.CreateProtocolCardCheckoutLink(plan: "plus", promo: false);
+        Assert.DoesNotContain("--plan-promo", plain.Arguments);
+    }
+
+    [Fact]
+    public void CreateProtocolCardPayment_PlanIsSentForQuotesToo_Auto3dsIsPayOnly()
+    {
+        var payPlan = BackendCommandPlanner.CreateProtocolCardPayment(
+            checkoutUrl: "https://checkout.example.test/c/pay/cs_live_999",
+            publishableKey: "pk_live_abc",
+            quoteOnly: false,
+            checkoutPlan: "plus",
+            auto3ds: true);
+
+        Assert.Contains("--checkout-plan", payPlan.Arguments);
+        Assert.Contains("plus", payPlan.Arguments);
+        Assert.Contains("--protocol-auto-3ds", payPlan.Arguments);
+
+        var quotePlan = BackendCommandPlanner.CreateProtocolCardPayment(
+            checkoutUrl: "https://checkout.example.test/c/pay/cs_live_999",
+            publishableKey: "pk_live_abc",
+            quoteOnly: true,
+            checkoutPlan: "plus",
+            auto3ds: true);
+
+        // The plan rides along so the quote can show catalog price / due amount.
+        Assert.Contains("--checkout-plan", quotePlan.Arguments);
+        Assert.DoesNotContain("--protocol-auto-3ds", quotePlan.Arguments);
     }
 }

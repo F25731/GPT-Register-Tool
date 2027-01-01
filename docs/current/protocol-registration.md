@@ -18,19 +18,23 @@ rate; see [Validation limits](#validation-limits).
 | Concern | Module |
 | --- | --- |
 | Protocol step functions (signin, authorize, continue, OTP, TOTP) | `sms_tool/auth_flow/` (`steps`, `signup`, `login`, `otp`, `totp`) |
-| Stage order, runtime state, persistence | `sms_tool/registration/handlers.py`; bootstrap, identity, auth and register stage bodies live in `registration/bootstrap_stages.py` / `identity_stages.py` / `auth_stages.py` / `register_stages.py` and are reached through thin delegates |
+| Stage order, runtime state, persistence | Post-bootstrap sequence table `sms_tool/registration/state.py::PROTOCOL_PIPELINE` (shared by fresh and resumed runs via `run_protocol_pipeline`); lifecycle/delegates in `sms_tool/registration/handlers.py`, resume glue in `registration/resume.py`; stage bodies live in `registration/bootstrap_stages.py` / `identity_stages.py` / `auth_stages.py` / `register_stages.py` |
 | Persistence seam, stage executor, pure helpers, email-OTP stages, account/session/AT-probe stages, edge-challenge hook, resume stage, Sentinel stages | `sms_tool/registration/persistence.py`, `registration/stage_runner.py`, `registration/protocol_helpers.py`, `registration/otp_stages.py`, `registration/account_stages.py`, `registration/edge_challenge.py`, `registration/resume.py`, `registration/sentinel_stages.py` |
 | `registration.*` boolean toggle parsing (one `Mapping`-safe, two-sided owner) | `sms_tool/registration/flags.py` — `auth_flow.steps._registration_flag` keeps a deliberate copy, because importing the leaf module from `auth_flow` would grow the import-layer ratchet |
-| Account creation and OTP validate wire calls | `sms_tool/registration/account_creation.py` |
+| Account creation wire call; OTP validate wire call | `sms_tool/registration/account_creation.py` (re-exports `validate_email_otp`); OTP validate single wire owner `sms_tool/transport/http_utils.py::validate_email_otp`, shared with `auth_flow.deps` without an `auth_flow -> registration` import edge |
 | Sentinel token issuance | `sms_tool/sentinel/` (facade `sms_tool/registration/sentinel_tokens.py`) |
 | AT probe, warm-session promotion/trace piggyback, result contract, funnel | `sms_tool/registration/outcome.py`, `sms_tool/registration/warmup.py`, `registration/result.py`, `registration/funnel.py` |
 | Protocol entry points: `run_email` / `run_batch` dispatch, runtime-config and driver selection, and the per-invocation `RegistrationOperations` binding | `sms_tool/registration/orchestrator.py` (a module, not a package — stage order and stage bodies live in `registration/handlers.py` and the sibling stage modules) |
 | Optional local `proxy-pool-rs` sticky listener bridge (`registration.protocol_proxy_pool_bridge` / `GPT_PROTOCOL_PROXY_BRIDGE=1`) & `wreq` transport canary (`registration.protocol_http_backend_canary_percent`) | `sms_tool/proxy/bridge.py::ProtocolProxyPoolBridge` (`pin-<idx>.<b64url>` dynamic sticky SID credential override with bounded Tokio connect retries) + `sms_tool/transport/http_backend.py` |
 
-`registration/handlers.py` owns stage order (the bootstrap/identity/auth/register
-bodies sit in their own modules behind delegates); the `auth_flow/` package owns only the step
-functions. A change to endpoint order belongs in the handler, not in a
-step.
+`registration/state.py` `PROTOCOL_PIPELINE` owns post-bootstrap stage order
+(executed through `run_protocol_pipeline` by both `handlers.run` and
+`resume_post_create`, so fresh and resumed tails cannot drift); bootstrap and
+lifecycle stay in `handlers.py`, and stage bodies sit in their sibling modules
+behind delegates. `auth_flow` no longer imports `registration` at module scope
+(shared rate-limit cooldown state lives in `transport/backoff.py`, OTP validate
+in `transport/http_utils.py`, and `auth_flow.otp._safe_int` is a local copy pinned
+by a parity test).
 
 ## Two lanes
 
@@ -91,6 +95,20 @@ arms a `login_challenge` that every later `email-otp/validate` rejects with
 It has never carried a challenge payload, and calling it after a bare `2xx`
 `send` acknowledgement dispatches a second code for the same transaction — stop
 on the acknowledgement instead.
+
+The **signup-lane resend** (`registration/otp_strategy.py::send_registration_email_otp`,
+the `otp_poll.resend` callback of `wait_email_otp`) follows the reference
+implementation (`turb-gpt-free-register` `resend_registration_otp`): it re-arms
+the live challenge with `POST {auth_base}/api/accounts/email-otp/resend` first,
+falls back to `POST {auth_base}/api/accounts/passwordless/send-otp` only when
+that is rejected (`400`/`404`/`405`/`409`, or a `2xx` whose JSON body reports
+`success: false` / `error`), and re-establishes the verification page with the
+same GET navigation as the first send only after both are rejected.  Re-posting
+`email-otp/send` over the live challenge is the 2026-12-19 failure: resend 200
+→ `email-otp/validate` 409 `invalid_state` → `password_claimed_unfinished`
+(`dead_end`, the paid address is burned).  After any resend,
+`otp_stages._resend_email_otp` re-reads the transaction dump so `otp_send_dump`
+(the timeout-attribution input) reflects the transaction the resend left behind.
 
 ## Existing-login lane phases
 
@@ -163,8 +181,8 @@ Registration flows registered there are `username_password_create`
 Registered there are both checkout flows, and they are
 **not** interchangeable:
 
-- **Checkout create** mints `chatgpt_checkout` — `CHECKOUT_SENTINEL_FLOW` at `sms_tool/sentinel/client.py:63`, issued by `issue_checkout_sentinel` at `sms_tool/sentinel/client.py:836`.
-- **Checkout approve** mints `checkout_session_approval` — `PPLinkExtractor._fresh_approval_sentinel` mints it at `sms_tool/paypal/extract.py:286` (the retired UPI approve lane previously used the same flow).
+- **Checkout create** mints `chatgpt_checkout` — `CHECKOUT_SENTINEL_FLOW` at `sms_tool/sentinel/client.py:65`, issued by `issue_checkout_sentinel` at `sms_tool/sentinel/client.py:884`.
+- **Checkout approve** mints `checkout_session_approval` — `PPLinkExtractor._fresh_approval_sentinel` (delegate in `sms_tool/paypal/extract.py:239`) mints it in `sms_tool/paypal/extract_proxy.py:71` (the retired UPI approve lane previously used the same flow).
 
   🔴 **How to write a guardable pointer here** — two rules, both learned the hard
   way by watching this pair drift by 13 lines when an unrelated `paypal/extract.py`
@@ -233,7 +251,7 @@ that from the retained data, and the reason is worth keeping:
 
 | Source | Result |
 | --- | --- |
-| Source code | Conclusive for the **fact**: 6 of 7 call approve with no Sentinel (`direct_card` never calls approve). UPI and PayPal do mint `checkout_session_approval` (`sms_tool/paypal/extract.py:537`) |
+| Source code | Conclusive for the **fact**: 6 of 7 call approve with no Sentinel (`direct_card` never calls approve). UPI and PayPal do mint `checkout_session_approval` (`sms_tool/paypal/extract_proxy.py:77`) |
 | 391 retained `runtime/logs/processes/*/backend_stdout.jsonl` | The extractor approve **failure path never fired**: `approve 未通过`, `approve_http_`, `approve 失败`, `approve_result_blocked` = **0 occurrences**. Says nothing about whether a token would have been needed, because success is not logged |
 | Same logs, in-process side | The mint is exercised and healthy: **65** `checkout_session_approval Sentinel ready (bridge …)` lines and **0** `Sentinel unavailable` — but all 125 `Sentinel ready` lines are UPI's bridge form, so this is **UPI-only** evidence; PayPal's `_fresh_approval_sentinel` success line appears **0** times, so that rail did not reach approve in the window |
 | Extractor `dumps/` (`ideal/dumps`, `twint/dumps`) | **Empty** — the `approve` dump is written with `force=True`, so it existed, but it was purged |
@@ -486,6 +504,17 @@ failures stuck on `pending=true`. That is below the pre-registered 30 per arm, s
 the harness still reads `underpowered`; the flip is an operating decision, not a
 finished A/B. `false` restores the legacy assumed pre-send and is the baseline arm.
 
+`registration.password_step_otp_fallback` (default `false`) opts into recovering a
+password-lane `user/register` failure that answers HTTP 400 `invalid_auth_step` while the
+transaction URL is already on `/email-verification`. By default that shape still aborts as
+`password_step_unconfirmed:invalid_auth_step` without burning an email OTP (the 2026-09-16
+contract). When enabled, the workflow switches to the passwordless OTP lane, sends a fresh
+code via `/api/accounts/passwordless/send-otp`, and after `create_account` and a successful
+AT probe calls the password-set flow (`password/reset` with fallback to `password/add`) to
+attach `s.password` (or a generated strong password) to the account. If password setting
+fails, `password` stays empty in the result and `registration_warning` records
+`password_set_after_fallback_failed:<error>` instead of reporting an unusable password.
+
 `registration.passwordless_explicit_send_otp` (default `true`) makes the
 passwordless lane POST `/api/accounts/passwordless/send-otp` the way the
 verification page does in the browser HAR: empty body, no `Content-Type`, a fresh
@@ -574,9 +603,10 @@ challenge reported `so.required=true` for `authorize_continue` / `oauth_create_a
 `transport/auth_headers.py`).
 
 `registration.chatgpt_bootstrap.enabled` (default `false`) now also drives a
-protocol-lane warm-up (`sms_tool/registration/warmup.py`): right after the
-access token is confirmed, 14 read-only bearer GETs (consent, `me`,
-`accounts/check`, models, conversations, ...) plus a dwell taken from
+protocol-lane warm-up (`sms_tool/registration/warmup.py`): once the verdict is
+set and TOTP enrollment has finished (never before 2FA), 14 read-only bearer GETs
+(consent, `me`, `accounts/check`, models, conversations, ...) with cancellable
+pacing sleeps (none after the final GET) plus a dwell taken from
 `registration.post_registration_dwell_seconds_range`, logged as
 `Post-signup warm-up: ok=<n>/<m> dwell=<s>s`. It never raises. Measured
 2026-10-11 (n<=7 per arm): it does **not** stop the access token from being

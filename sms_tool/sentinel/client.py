@@ -20,11 +20,13 @@ from ..transport.auth_headers import (
     browser_family,
     sentinel_fingerprint,
 )
-from ..transport.http_client import request_with_retry
+from ..transport.http_client import request_attempts, request_with_retry
 from ..kernel.native_loader import load_native_module
 from ..proxy.entry import normalize_proxy_url, redact_proxy_text
 from .bundle import SentinelBundleError, sentinel_version
 from .native_ffi import SentinelNativeError, requirements_token as _native_requirements_token
+from .pow import forge_token as _pow_forge_token
+from .pow import requirements_token as _pow_requirements_token
 from .runner import SentinelRunnerError, run_sentinel_sdk
 from .surface import random_probes
 
@@ -322,10 +324,12 @@ def _native_requirements_enabled() -> bool:
     return True
 
 
-def _requirements_token_python(device_id: str, profile: Mapping[str, Any]) -> str:
-    """Pure-Python fallback requirements proof when ``sentinel_vm`` is disabled or absent."""
-    import base64
+def _sdk_config(device_id: str, profile: Mapping[str, Any]) -> list[Any]:
+    """The SDK's 25-tuple config (``sdk.js getConfig()``) built from a profile.
 
+    One owner: the requirements proof and the pure-Python enforcement proof both
+    read it, so a slot can never drift between the two.
+    """
     screen = str(profile.get("screen") or "1920x1080")
     width, _, height = screen.partition("x")
     tz_name = str(profile.get("timezone") or "UTC")
@@ -335,7 +339,7 @@ def _requirements_token_python(device_id: str, profile: Mapping[str, Any]) -> st
     nav_probe, doc_probe, win_probe = random_probes(seed, profile)
     time_origin = float(profile.get("time_origin") or (time.time() * 1000 - 12345.67))
     heap_limit = int(profile.get("js_heap_size_limit") or 4_395_630_592)
-    config = [
+    return [
         _safe_screen_dimension(width, 1920) + _safe_screen_dimension(height, 1080),
         _requirements_date_string(tz_name, tz_label),
         heap_limit if family in _CHROMIUM_FAMILIES else None,
@@ -362,10 +366,36 @@ def _requirements_token_python(device_id: str, profile: Mapping[str, Any]) -> st
         0,
         1 if family in _INSTALL_TRIGGER_FAMILIES else 0,
     ]
-    encoded = base64.b64encode(json.dumps(config, ensure_ascii=False, separators=(",", ":")).encode("utf-8")).decode(
-        "ascii"
-    )
-    return f"gAAAAAC{encoded}~S"
+
+
+def _requirements_token_python(device_id: str, profile: Mapping[str, Any]) -> str:
+    """Pure-Python fallback requirements proof when ``sentinel_vm`` is disabled or absent."""
+    config = _sdk_config(device_id, profile)
+    # One owner for the encoding and the difficulty search (``sentinel.pow``):
+    # the requirements proof uses the internal seed with difficulty "0", so it
+    # still has to satisfy the hash prefix.
+    return _pow_requirements_token(config, seed=str(profile.get("session_id") or device_id or "0"))
+
+
+def _forge_token_python(
+    challenge: Mapping[str, Any],
+    *,
+    flow: str,
+    device_id: str,
+    profile: Mapping[str, Any],
+) -> str:
+    """Forge the complete SDK token in pure Python, or ``""`` when it cannot.
+
+    Complete means what the SDK would have produced: an enforcement ``p`` from
+    the challenge's own ``proofofwork``, ``c``/``id``/``flow``, and ``t``/``so``
+    only as ``null`` when the challenge does not require them. A challenge that
+    needs the Turnstile ``dx`` or Session-Observer VM answers ``""`` so the
+    caller keeps the native failure instead of sending a half token.
+    """
+    try:
+        return _pow_forge_token(challenge, _sdk_config(device_id, profile), flow=flow, device_id=device_id)
+    except ValueError:
+        return ""
 
 
 def _requirements_token(device_id: str, profile: Mapping[str, Any]) -> str:
@@ -488,6 +518,12 @@ def _challenge(
     # which is what a real browser does on the password page.  Empty (the
     # default for a single flow) generates a fresh proof as before.
     proof = str(requirements_proof or "") or _requirements_token(device_id, profile)
+    # ``request_with_retry`` retries transport failures ``http_retries`` times, so
+    # passing the caller's whole budget as the per-attempt timeout made a "60 s"
+    # mint cost 3x120 s (2026-12-28 scan R3). Split the budget instead of
+    # dropping the retry, which existing coverage pins.
+    budget_seconds = max(10, min(int(timeout_seconds or 60), 120))
+    per_attempt_timeout = max(10, budget_seconds // max(1, request_attempts()))
     response = request_with_retry(
         session,
         "post",
@@ -505,7 +541,7 @@ def _challenge(
             site="same-origin",
             priority="u=1, i",
         ),
-        timeout=max(10, min(int(timeout_seconds or 60), 120)),
+        timeout=per_attempt_timeout,
         impersonate=auth_impersonate(),
     )
     status = int(getattr(response, "status_code", 0) or 0)
@@ -568,16 +604,28 @@ def issue_sentinel_token(
             timeout_seconds=timeout_seconds,
             requirements_proof=requirements_proof,
         )
-        token = run_sentinel_sdk(
-            challenge,
-            flow=flow,
-            device_id=device_id,
-            profile=active_profile,
-            cookie=_cookie_value(active_session, device_id, cookie_header),
-            page_url=str(page_url or FLOW_PAGE_URLS[flow]),
-            timeout_seconds=timeout_seconds,
-            challenge_proof=challenge_proof,
-        )
+        try:
+            token = run_sentinel_sdk(
+                challenge,
+                flow=flow,
+                device_id=device_id,
+                profile=active_profile,
+                cookie=_cookie_value(active_session, device_id, cookie_header),
+                page_url=str(page_url or FLOW_PAGE_URLS[flow]),
+                timeout_seconds=timeout_seconds,
+                challenge_proof=challenge_proof,
+            )
+        except SentinelRunnerError:
+            # Pure-Python forge for the synthetic half: it only answers when the
+            # challenge needs no VM program, and a half token is never sent.
+            token = _forge_token_python(
+                challenge,
+                flow=flow,
+                device_id=device_id,
+                profile=active_profile,
+            )
+            if not token:
+                raise
     except (SentinelRunnerError, SentinelIssueError):
         raise
     except Exception as exc:

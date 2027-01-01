@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from playwright.sync_api import Error as PlaywrightError
+
 import logging
 import time
 import uuid
@@ -15,6 +17,7 @@ logger = logging.getLogger(__name__)
 # patch around with tests/browser_flow_patch.py. Module attribute access makes
 # the source module the only place a patch can land.
 from . import decisions, dom_fields, flow_steps, form_steps, page_state, recovery, session
+from . import post_totp_session as _post_totp, result_assembly as _result_assembly
 from .context import prepare_browser_context
 
 from ...registration import chatgpt_bootstrap
@@ -26,13 +29,23 @@ from ...mailbox import router as mailbox_pkg
 from ...proxy import entry as proxy_entry
 from ...accounts import account_identity
 from ...mailbox.service import MailboxService
-from ...proxy.entry import redact_proxy_text
 from ...registration.state import RegistrationState, RegistrationStateMachine
 from ...utils import generate_password, random_birthdate, random_name
 from .. import external_sessions
-from ..base import BrowserRegistrationError, driver_capabilities, normalize_registration_driver
+from ..base import DRIVERS, BrowserRegistrationError, normalize_registration_driver
 from collections.abc import Mapping
 from typing import Any
+from urllib.parse import urlsplit
+
+_GOTO_FAIL_FAST_MARKERS = (
+    "err_tunnel_connection_failed",
+    "err_proxy_connection_failed",
+    "connect tunnel failed",
+    # Chromium's own connect timeout on the cloud container/proxy leg; an
+    # in-place wait_until retry keeps the same dead exit (21:01 batch 0/4).
+    "err_timed_out",
+    "err_connection_timed_out",
+)
 
 
 def _goto_with_retry(page: Any, url: str, *, timeout_ms: int, attempts: int = 2) -> int:
@@ -50,6 +63,12 @@ def _goto_with_retry(page: Any, url: str, *, timeout_ms: int, attempts: int = 2)
             return attempt
         except Exception as exc:
             last_error = exc
+            # Tunnel failure or Chromium's connect timeout means the proxy/cloud
+            # leg did not answer: retrying the same exit with another wait_until
+            # cannot succeed. Fail fast so the outer attempt can draw a fresh
+            # session instead of burning another 30s.
+            if any(m in str(exc).lower() for m in _GOTO_FAIL_FAST_MARKERS):
+                raise
             if attempt >= attempts or not recovery.is_navigation_retryable(exc):
                 raise
             registration_progress.registration_stage(
@@ -65,6 +84,131 @@ def _goto_with_retry(page: Any, url: str, *, timeout_ms: int, attempts: int = 2)
     if last_error is None:  # pragma: no cover
         raise RuntimeError("goto retry loop exited without a navigation result")
     raise last_error
+
+
+def _navigate_and_fill_signup_email(
+    page: Any,
+    browser: Any,
+    *,
+    machine: Any,
+    email: str,
+    mailbox: Any,
+    proxy: str | None,
+    device_id: str,
+    start_url: str,
+    chat_base: str,
+    auth_base: str,
+    timeout: int,
+    config: Mapping[str, Any],
+) -> int:
+    """Open landing page, wait for email form and submit it; return issued-at anchor."""
+    browser.add_device_cookie(device_id, chat_base, auth_base)
+    machine.transition(RegistrationState.AUTH_FLOW)
+    registration_progress.registration_stage("browser_navigate")
+    _goto_with_retry(page, start_url, timeout_ms=timeout * 1_000)
+    registration_progress.registration_stage("browser_signup_ready")
+    form_steps._maybe_accept_cookies(page)
+    chatgpt_bootstrap.run_anonymous_bootstrap(page, config)
+    _ensure_signup_ready_with_reload(page, timeout=timeout, config=config)
+    mailbox_pkg.snapshot_mailbox_message(mailbox, proxy=proxy)
+    started = int(time.time())
+    registration_progress.registration_stage("browser_email_fill")
+    form_steps._fill_email(page, email, config=config)
+    return started
+
+
+def _run_in_browser_session(
+    browser: Any,
+    *,
+    machine: Any,
+    driver_name: str,
+    email: str,
+    mailbox: Any,
+    mailbox_service: Any,
+    password: str | None,
+    full_name: str,
+    birthdate: str,
+    device_id: str,
+    start_url: str,
+    chat_base: str,
+    auth_base: str,
+    timeout: int,
+    otp_timeout: int,
+    config: Mapping[str, Any],
+    proxy: str | None,
+    proxy_metadata: Mapping[str, Any] | None,
+    geo_audit: dict[str, Any],
+    browser_identity: dict[str, Any],
+    browser_profile: Mapping[str, Any],
+    browser_geo: Mapping[str, Any] | None,
+    browser_geo_enabled: bool,
+    enroll_2fa: bool,
+    probe_fn: Any,
+    run_started_mono: float,
+) -> dict[str, Any]:
+    _country_check = decisions.proxy_country_check_mode(driver_name, config)
+    if _country_check != "off":
+        updated_metadata = _verify_browser_egress_country(
+            browser,
+            driver_name=driver_name,
+            country_check=_country_check,
+            timeout=timeout,
+            proxy_metadata=proxy_metadata,
+            geo_audit=geo_audit,
+        )
+        # Update in place so run_browser_registration's except-path finalize sees
+        # the probe result too (tests and callers pass a shared dict).
+        if isinstance(proxy_metadata, dict) and isinstance(updated_metadata, dict):
+            proxy_metadata.clear()
+            proxy_metadata.update(updated_metadata)
+        else:
+            proxy_metadata = updated_metadata
+    page = browser.page
+    started = _navigate_and_fill_signup_email(
+        page,
+        browser,
+        machine=machine,
+        email=email,
+        mailbox=mailbox,
+        proxy=proxy,
+        device_id=device_id,
+        start_url=start_url,
+        chat_base=chat_base,
+        auth_base=auth_base,
+        timeout=timeout,
+        config=config,
+    )
+    return _execute_post_email_browser_stages(
+        page=page,
+        browser=browser,
+        machine=machine,
+        mailbox_service=mailbox_service,
+        mailbox=mailbox,
+        driver_name=driver_name,
+        start_url=start_url,
+        email=email,
+        password=password,
+        full_name=full_name,
+        birthdate=birthdate,
+        device_id=device_id,
+        account_key=email,
+        browser_identity=browser_identity,
+        browser_profile=browser_profile,
+        browser_geo=browser_geo,
+        browser_geo_enabled=browser_geo_enabled,
+        geo_audit=geo_audit,
+        chat_base=chat_base,
+        auth_base=auth_base,
+        timeout=timeout,
+        otp_timeout=otp_timeout,
+        started=started,
+        proxy=proxy,
+        proxy_metadata=proxy_metadata,
+        config=config,
+        enroll_2fa=enroll_2fa,
+        probe_fn=probe_fn,
+        run_started_mono=run_started_mono,
+    )
 
 
 def run_browser_registration(
@@ -120,11 +264,12 @@ def run_browser_registration(
             config=config,
         )
     )
+    # Monotonic start anchor for the standardized browser ``timing`` block.
+    run_started_mono = time.monotonic()
     try:
-        # Admission must happen before a browser process/context is allocated.
-        # Acquiring at the later AUTH_FLOW transition let queued workers hold
-        # idle Camoucat instances while the auth cap was saturated.
-        registration_progress.admit_registration_stage("auth_flow")
+        # browser_slot bounds cold start; AUTH_FLOW switches to the auth gate.
+        registration_progress.admit_registration_stage("browser_slot")
+        registration_progress.registration_stage("browser_session_open")
         with flow_steps._browser_session_scope(
             driver_name=driver_name,
             config=config,
@@ -137,54 +282,33 @@ def run_browser_registration(
             viewport=_browser_viewport,
             session_factory=session_factory,
         ) as browser:
-            _country_check = decisions.proxy_country_check_mode(driver_name, config)
-            if _country_check != "off":
-                proxy_metadata = _verify_browser_egress_country(
-                    browser,
-                    driver_name=driver_name,
-                    country_check=_country_check,
-                    timeout=timeout,
-                    proxy_metadata=proxy_metadata,
-                    geo_audit=geo_audit,
-                )
-            page = browser.page
-            browser.add_device_cookie(device_id, chat_base, auth_base)
-            machine.transition(RegistrationState.AUTH_FLOW)
-            _goto_with_retry(page, start_url, timeout_ms=timeout * 1_000)
-            form_steps._maybe_accept_cookies(page)
-            chatgpt_bootstrap.run_anonymous_bootstrap(page, config)
-            _ensure_signup_ready_with_reload(page, timeout=timeout, config=config)
-            mailbox_pkg.snapshot_mailbox_message(mailbox, proxy=proxy)
-            started = int(time.time())
-            form_steps._fill_email(page, email, config=config)
-            return _execute_post_email_browser_stages(
-                page=page,
-                browser=browser,
+            return _run_in_browser_session(
+                browser,
                 machine=machine,
-                mailbox_service=mailbox_service,
-                mailbox=mailbox,
                 driver_name=driver_name,
-                start_url=start_url,
                 email=email,
+                mailbox=mailbox,
+                mailbox_service=mailbox_service,
                 password=password,
                 full_name=full_name,
                 birthdate=birthdate,
                 device_id=device_id,
-                account_key=account_key,
+                start_url=start_url,
+                chat_base=chat_base,
+                auth_base=auth_base,
+                timeout=timeout,
+                otp_timeout=otp_timeout,
+                config=config,
+                proxy=proxy,
+                proxy_metadata=proxy_metadata,
+                geo_audit=geo_audit,
                 browser_identity=browser_identity,
                 browser_profile=_browser_profile,
                 browser_geo=_browser_geo,
                 browser_geo_enabled=_browser_geo_enabled,
-                geo_audit=geo_audit,
-                chat_base=chat_base,
-                timeout=timeout,
-                otp_timeout=otp_timeout,
-                started=started,
-                proxy=proxy,
-                proxy_metadata=proxy_metadata,
-                config=config,
                 enroll_2fa=enroll_2fa,
                 probe_fn=probe_fn,
+                run_started_mono=run_started_mono,
             )
     except BrowserRegistrationError as exc:
         return _handle_browser_registration_error(
@@ -234,6 +358,7 @@ def _execute_post_email_browser_stages(
     browser_geo_enabled: bool,
     geo_audit: dict[str, Any],
     chat_base: str,
+    auth_base: str,
     timeout: int,
     otp_timeout: int,
     started: int,
@@ -242,6 +367,7 @@ def _execute_post_email_browser_stages(
     config: Mapping[str, Any],
     enroll_2fa: bool,
     probe_fn: Any,
+    run_started_mono: float | None = None,
 ) -> dict[str, Any]:
     password_used = _advance_to_otp_or_post_password_state(
         page,
@@ -295,13 +421,18 @@ def _execute_post_email_browser_stages(
         browser_geo_enabled=browser_geo_enabled,
         geo_audit=geo_audit,
         chat_base=chat_base,
+        auth_base=auth_base,
+        start_url=start_url,
         timeout=timeout,
+        otp_timeout=otp_timeout,
         proxy=proxy,
         proxy_metadata=proxy_metadata,
         config=config,
         enroll_2fa=enroll_2fa,
         probe_fn=probe_fn,
         mailbox=mailbox,
+        mailbox_service=mailbox_service,
+        run_started_mono=run_started_mono,
     )
 
 
@@ -373,8 +504,10 @@ def _resolve_browser_geo_and_profile(
     locale, timezone_id = decisions.aligned_locale_timezone(browser_profile, locale, timezone_id)
     locale_parts = str(locale or "").replace("_", "-").split("-")
     locale_country = locale_parts[-1] if len(locale_parts) > 1 else ""
+    spec = DRIVERS.get(driver_name)
+    locale_managed = driver_name in decisions.SCREEN_MANAGED_DRIVERS or bool(spec is not None and spec.remote_browser)
     geo_audit = {
-        "fingerprint_country": (locale_country if driver_name in decisions.SCREEN_MANAGED_DRIVERS else ""),
+        "fingerprint_country": (locale_country if locale_managed else ""),
         "exit_country": str((browser_geo or {}).get("country") or (proxy_metadata or {}).get("actual_country") or ""),
         "source": ("geo_probe" if (browser_geo or {}).get("country") else "preflight"),
     }
@@ -391,36 +524,47 @@ def _verify_browser_egress_country(
     proxy_metadata: Mapping[str, Any] | None,
     geo_audit: dict[str, Any],
 ) -> Mapping[str, Any] | None:
+    # Non-blocking audit: pre-browser geo probe already measured exit_country;
+    # do not spend another ~6s browser navigation re-measuring the same exit.
+    known_exit = str(geo_audit.get("exit_country") or "").strip()
+    if country_check != "blocking" and known_exit:
+        if proxy_metadata is not None and not str(proxy_metadata.get("actual_country") or "").strip():
+            proxy_metadata = {**proxy_metadata, "actual_country": known_exit}
+        return proxy_metadata
     verification = external_sessions.verify_browser_proxy_country(
         browser,
         expected_country=str((proxy_metadata or {}).get("expected_country") or ""),
         timeout_seconds=min(20, timeout),
     )
+    actual_measured = str(verification.get("actual_country") or "").strip()
     if proxy_metadata is not None:
         updated = dict(proxy_metadata)
-        updated["actual_country"] = verification.get("actual_country", "")
+        updated["actual_country"] = actual_measured or str(updated.get("actual_country") or "")
         proxy_metadata = updated
-    geo_audit["exit_country"] = str(verification.get("actual_country") or "")
-    geo_audit["source"] = "browser_probe"
+    if actual_measured:
+        geo_audit["exit_country"] = actual_measured
+        geo_audit["source"] = "browser_probe"
     if not verification.get("ok"):
         country_error = str(verification.get("error") or "unknown")
         if country_check == "blocking":
             raise BrowserRegistrationError(f"{driver_name}_proxy_country_mismatch", country_error)
-        logger.warning(
-            "egress country probe (%s, non-fatal): %s (expected=%s actual=%s)",
-            driver_name,
-            country_error,
-            str((proxy_metadata or {}).get("expected_country") or ""),
-            str(verification.get("actual_country") or ""),
-        )
+        country_detail = str(country_error)
+        expected_c = str((proxy_metadata or {}).get("expected_country") or "")
+        actual_c = str(verification.get("actual_country") or "")
+        if expected_c or actual_c:
+            country_detail += f" (expected={expected_c} actual={actual_c})"
+        logger.warning("egress country probe (%s, non-fatal): %s", driver_name, country_detail)
     return proxy_metadata
 
 
 def _ensure_signup_ready_with_reload(page: Any, *, timeout: int, config: Mapping[str, Any]) -> None:
+    # Early reload beats waiting out the full page timeout on a stalled SPA
+    # shell (measured 47.9s + 51.6s retry = ~100s lost before reload kicked in).
+    # Operator override registration.stage_timeouts.auth_flow still wins.
     try:
         page_state._ensure_signup_page_ready(
             page,
-            timeout_seconds=recovery.stage_timeout(config, "auth_flow", min(45, timeout), maximum=120),
+            timeout_seconds=recovery.stage_timeout(config, "auth_flow", min(22, timeout), maximum=120),
             config=config,
         )
     except BrowserRegistrationError as exc:
@@ -428,12 +572,12 @@ def _ensure_signup_ready_with_reload(page: Any, *, timeout: int, config: Mapping
             raise
         registration_progress.registration_stage("auth_flow_retry", detail="signup_ready_reload")
         try:
-            page.reload(wait_until="commit", timeout=max(5_000, timeout * 1_000))
+            page.reload(wait_until="commit", timeout=max(5_000, min(20_000, timeout * 1_000)))
         except Exception:
             pass
         page_state._ensure_signup_page_ready(
             page,
-            timeout_seconds=recovery.stage_timeout(config, "auth_flow", min(30, timeout), maximum=120),
+            timeout_seconds=recovery.stage_timeout(config, "auth_flow", min(25, timeout), maximum=120),
             config=config,
         )
 
@@ -471,6 +615,33 @@ def _wait_and_validate_user_register_state(
     return state
 
 
+def _wait_for_post_password_state(
+    page: Any,
+    *,
+    browser: Any,
+    timeout: int,
+    config: Mapping[str, Any],
+) -> str:
+    """Wait until the password SPA routes away from the password form.
+
+    The form stays mounted for a moment after submit, so a single state probe
+    answers "password" and the caller then skips the OTP poll entirely (the
+    password is accepted server-side, the code is never typed).
+    """
+    deadline = time.monotonic() + max(5, min(int(timeout or 15), 30))
+    state = "password"
+    while time.monotonic() < deadline:
+        page = getattr(browser, "page", None) or page
+        state = _wait_and_validate_user_register_state(page, browser=browser, timeout=timeout, config=config)
+        if state != "password":
+            return state
+        try:
+            page.wait_for_timeout(600)
+        except (PlaywrightError, RuntimeError, OSError, ValueError, TypeError):
+            time.sleep(0.6)
+    return state
+
+
 def _advance_to_otp_or_post_password_state(
     page: Any,
     *,
@@ -481,14 +652,24 @@ def _advance_to_otp_or_post_password_state(
     config: Mapping[str, Any],
 ) -> bool:
     machine.transition(RegistrationState.USER_REGISTER)
+    prefer_password = form_steps._prefer_password_signup_mode(config)
     state = _wait_and_validate_user_register_state(page, browser=browser, timeout=timeout, config=config)
+    if prefer_password and state == "otp":
+        if form_steps._try_enter_signup_password_page(
+            page, timeout_ms=min(20_000, max(5_000, int(timeout or 15) * 1_000))
+        ):
+            page = getattr(browser, "page", None) or page
+            state = _wait_and_validate_user_register_state(page, browser=browser, timeout=timeout, config=config)
     if state == "password":
         password_used = form_steps._fill_password_if_present(page, password or "", config=config)
     else:
         password_used = False
+    if prefer_password and not password_used:
+        cur_path = urlsplit(str(getattr(page, "url", "") or "")).path or "/"
+        raise BrowserRegistrationError("browser_password_step_unavailable", f"state={state} path={cur_path}")
     machine.transition(RegistrationState.EMAIL_OTP_SEND)
     if password_used:
-        _wait_and_validate_user_register_state(page, browser=browser, timeout=timeout, config=config)
+        _wait_for_post_password_state(page, browser=browser, timeout=timeout, config=config)
     return password_used
 
 
@@ -517,7 +698,38 @@ def _try_restart_or_resend_otp(
             restarted = True
         except Exception:
             restarted = False
-    return page, (restarted or bool(dom_fields._click_resend(page)))
+    if restarted:
+        return page, True
+    # OpenAI's /email-verification resend control is a form submit with a
+    # localized label and no intent/resend attribute; plain selectors miss it.
+    return page, (bool(dom_fields._click_resend(page)) or _click_verification_resend(page))
+
+
+def _click_verification_resend(page: Any) -> bool:
+    """Click the localized /email-verification resend control via one DOM evaluate."""
+    try:
+        return (
+            page.evaluate(
+                """() => {
+              const visible = el => !!el && !!(el.offsetWidth || el.offsetHeight || el.getClientRects().length)
+                && getComputedStyle(el).visibility !== 'hidden' && getComputedStyle(el).display !== 'none'
+                && !el.disabled && el.getAttribute('aria-disabled') !== 'true';
+              const controls = [...document.querySelectorAll('button,input[type=submit],a,[role=button]')].filter(visible);
+              const target = controls.find(el => {
+                const text = String(el.textContent || el.value || '').toLowerCase();
+                return /resend|send again|重新发送|重新发送验证码|再发一次/.test(text);
+              });
+              if (target) { target.click(); return true; }
+              const form = document.querySelector('form[action*="resend"],form[action*="email-verification"]');
+              const submit = form && [...form.querySelectorAll('button,input[type=submit]')].find(visible);
+              if (submit) { submit.click(); return true; }
+              return false;
+            }"""
+            )
+            is True
+        )
+    except PlaywrightError:
+        return False
 
 
 def _poll_and_submit_browser_otp(
@@ -635,10 +847,12 @@ def _complete_post_otp_profile_and_navigate(
             except Exception:
                 pass
         page = getattr(browser, "page", None) or page
+        # Each reload gets the same bounded 30s probe budget as the first check;
+        # two 45s rounds made a genuinely stuck route burn ~140s before failing.
         state = page_state._post_otp_registration_state(
             page,
             browser=browser,
-            timeout_seconds=recovery.stage_timeout(config, "create_account", min(45, max(10, timeout)), maximum=180),
+            timeout_seconds=recovery.stage_timeout(config, "create_account", min(30, max(10, timeout)), maximum=180),
             config=config,
         )
     page = getattr(browser, "page", None) or page
@@ -659,7 +873,6 @@ def _complete_post_otp_profile_and_navigate(
             )
         if not profile_done:
             raise BrowserRegistrationError("browser_profile_submit_timeout")
-        page.wait_for_timeout(2_000)
     if page_state._manual_challenge(page):
         if not page_state._wait_for_challenge_clear(page, max_wait_seconds=30):
             raise BrowserRegistrationError("manual_challenge_required")
@@ -690,88 +903,53 @@ def _enroll_browser_totp_and_warmup(
                 totp_secret = str(twofa_result.get("totp_secret") or "")
             elif not twofa_result.get("error"):
                 twofa_result = {"ok": False, "reason": "browser_driver_deferred"}
-        except Exception as exc:
+        except (BrowserRegistrationError, AttributeError, OSError, RuntimeError, TypeError, ValueError) as exc:
             twofa_result = {"ok": False, "reason": f"browser_totp_exception: {type(exc).__name__}"}
     elif enroll_2fa:
         twofa_result = {"ok": False, "reason": "registration_not_successful"}
-    if success:
-        chatgpt_bootstrap.run_authenticated_bootstrap(page, access_token, device_id=device_id, config=config)
     return twofa_result, totp_secret
 
 
-def _finalize_browser_registration(
+def _browser_registration_country(
+    proxy: str | None,
+    geo_audit: Mapping[str, Any],
+    browser_geo: Mapping[str, Any] | None,
+    identity_context: Mapping[str, Any],
+) -> str:
+    measured = str(geo_audit.get("exit_country") or "") or str((browser_geo or {}).get("country") or "")
+    affinity_raw = identity_context.get("proxy_affinity")
+    affinity = affinity_raw.get("country") if isinstance(affinity_raw, Mapping) else ""
+    aff_country = str(identity_context.get("geo_country") or affinity or "")
+    return proxy_entry.resolve_registration_country(
+        proxy,
+        measured_country=measured,
+        affinity_country=aff_country,
+    )
+
+
+def _pinned_fingerprint_key(browser_identity: Mapping[str, Any]) -> str:
+    driver = str(browser_identity.get("driver") or "").strip().lower()
+    return "chrome152" if driver == "browser302" else ""
+
+
+def _build_browser_identity_context(
     *,
-    page: Any,
-    browser: Any,
-    machine: RegistrationStateMachine,
-    driver_name: str,
-    email: str,
-    password: str | None,
-    password_used: bool,
-    full_name: str,
-    birthdate: str,
+    proxy: str | None,
+    proxy_metadata: Mapping[str, Any] | None,
     device_id: str,
     account_key: str,
-    browser_identity: dict[str, Any],
+    browser_identity: Mapping[str, Any],
     browser_profile: Mapping[str, Any],
     browser_geo: Mapping[str, Any] | None,
     browser_geo_enabled: bool,
-    geo_audit: dict[str, Any],
-    chat_base: str,
-    timeout: int,
-    proxy: str | None,
-    proxy_metadata: Mapping[str, Any] | None,
     config: Mapping[str, Any],
-    enroll_2fa: bool,
-    probe_fn: Any,
-    mailbox: Any,
-) -> dict[str, Any]:
-    machine.transition(RegistrationState.AUTH_SESSION)
-    session_info = session._session_payload(
-        browser,
-        chat_base,
-        email,
-        timeout_seconds=recovery.stage_timeout(config, "auth_session", timeout, minimum=15, maximum=120),
-    )
-    auth_body = session_info["body"]
-    access_token = session_info["access_token"]
-    machine.transition(RegistrationState.ACCESS_TOKEN_PROBE)
-    effective_probe_fn = probe_fn
-    if effective_probe_fn is None:
-        effective_probe_fn = lambda account, **kwargs: session._browser_access_token_probe(
-            browser,
-            account,
-            timeout=int(kwargs.get("timeout") or timeout),
-        )
-    probe = registration_outcome._probe_registration_access_token(
-        access_token,
-        auth_body,
-        proxy=(None if effective_probe_fn is not None else proxy),
-        cfg=config,
-        probe_fn=effective_probe_fn,
-        stage_fn=registration_progress.registration_stage,
-        sleep_fn=time.sleep,
-    )
-    success, error, warning = registration_outcome._registration_outcome(True, {}, access_token, probe)
-    at_probe_pending = recovery.probe_pending(access_token, probe, success)
-    if success:
-        session._post_registration_dwell(config)
-    machine.transition(RegistrationState.TOTP_ENROLL)
-    twofa_result, totp_secret = _enroll_browser_totp_and_warmup(
-        page,
-        access_token=access_token,
-        device_id=device_id,
-        chat_base=chat_base,
-        success=success,
-        enroll_2fa=enroll_2fa,
-        config=config,
-    )
-    machine.transition(RegistrationState.FINALIZE)
-    _raw_pool_index = (proxy_metadata or {}).get("pool_index")
-    identity_context = dict(
+) -> tuple[dict[str, Any], str]:
+    raw_index = (proxy_metadata or {}).get("pool_index")
+    identity_context: dict[str, Any] = dict(
         account_identity.create_registration_identity(
             proxy,
-            pool_index=-1 if _raw_pool_index in (None, "") else int(_raw_pool_index),
+            pool_index=-1 if raw_index in (None, "") else int(raw_index),
+            fingerprint_key=_pinned_fingerprint_key(browser_identity),
             device_id=str(device_id),
             account_key=account_key,
             browser_identity=browser_identity,
@@ -792,124 +970,122 @@ def _finalize_browser_registration(
     auth_fingerprint_profile = str(
         identity_context.get("browser_fingerprint_profile") or identity_context.get("fingerprint_key") or ""
     )
-    registration_state, registration_success_basis = decisions.registration_state_and_basis(success, at_probe_pending)
-    result = registration_result.build_registration_result(
-        success=success,
-        registration_mode="browser",
-        registration_state=registration_state,
-        email=email,
-        error=dom_fields._safe_text(error),
-        password=(password or "") if password_used else "",
-        name=full_name,
-        birthdate=birthdate,
-        access_token=access_token,
-        id_token=session_info.get("id_token", ""),
-        auth_session=auth_body,
-        cookie_header=browser.cookie_header(),
-        device_id=device_id,
-        identity_context=identity_context,
-        auth_fingerprint_profile=auth_fingerprint_profile,
-        response={"auth_session": auth_body, "access_token_probe": probe},
-        quota_status=probe.get("quota_status", "") if isinstance(probe, dict) else "",
-        totp_secret=totp_secret,
-        twofa_enrollment=twofa_result,
-        registration_success_basis=registration_success_basis,
-        registration_country=proxy_entry.infer_proxy_country(proxy or ""),
-        registration_warning=dom_fields._safe_text(warning),
-        post_registration_ready=success,
-        mailbox_snapshot=registration_outcome._mailbox_snapshot(mailbox),
-        fingerprint_geo_audit=geo_audit,
-        extra={
-            "registration_driver": driver_name,
-            "access_token_probe": probe,
-            "browser_diagnostics": session._browser_diagnostics(page, driver_name),
-            "proxy_audit": session._safe_proxy_audit(proxy_metadata),
-            "driver_capabilities": driver_capabilities(driver_name),
-        },
-    )
-    machine.transition(RegistrationState.COMPLETED)
-    result["registration_machine"] = machine.snapshot()
-    return result
+    return identity_context, auth_fingerprint_profile
 
 
-def _handle_browser_registration_error(
-    exc: BrowserRegistrationError,
-    *,
-    machine: RegistrationStateMachine,
-    page: Any,
-    driver_name: str,
-    email: str,
-    mailbox: Any,
-    proxy_metadata: Mapping[str, Any] | None,
-    geo_audit: dict[str, Any],
-    diagnostics: dict[str, Any],
-) -> dict[str, Any]:
-    if machine.state is not RegistrationState.FAILED:
-        machine.fail(exc.code)
-    if page is not None:
-        diagnostics = session._browser_diagnostics(page, driver_name)
-    cancelled = exc.code == "registration_cancelled"
-    logger.warning(
-        "browser registration failed driver=%s code=%s cancelled=%s",
-        driver_name,
-        exc.code,
-        cancelled,
-    )
-    return registration_result.build_registration_failure_result(
-        error=dom_fields._safe_text(exc),
-        failure_class="cancelled" if cancelled else session._browser_failure_class(exc.code),
-        registration_state="cancelled" if cancelled else "failed",
-        email=email,
-        extra={
-            "registration_driver": driver_name,
-            "mailbox": registration_outcome._browser_mailbox_snapshot(mailbox),
-            "registration_machine": machine.snapshot(),
-            "browser_diagnostics": diagnostics,
-            "proxy_audit": session._safe_proxy_audit(proxy_metadata),
-            "fingerprint_geo_audit": geo_audit,
-            "driver_capabilities": driver_capabilities(driver_name),
-        },
-    )
+def _safe_browser_cookie_header(browser: Any) -> str:
+    """Read fallback cookies without letting a dead context crash finalize."""
+    try:
+        return str(browser.cookie_header() or "")
+    except (PlaywrightError, OSError, RuntimeError):
+        return ""
 
 
-def _handle_unexpected_browser_crash(
-    exc: Exception,
-    *,
-    machine: RegistrationStateMachine,
-    page: Any,
-    driver_name: str,
-    email: str,
-    mailbox: Any,
-    proxy: str | None,
-    proxy_metadata: Mapping[str, Any] | None,
-    geo_audit: dict[str, Any],
-    diagnostics: dict[str, Any],
-) -> dict[str, Any]:
-    if machine.state is not RegistrationState.FAILED:
-        machine.fail(type(exc).__name__)
-    if page is not None:
-        diagnostics = session._browser_diagnostics(page, driver_name)
-    error = redact_proxy_text(f"{type(exc).__name__}: {exc}", proxy)
-    logger.error(
-        "browser registration crashed driver=%s: %s",
-        driver_name,
-        error,
-        exc_info=exc,
-    )
-    return registration_result.build_registration_failure_result(
-        error=dom_fields._safe_text(error),
-        failure_class=session._browser_failure_class(str(exc)),
-        email=email,
-        extra={
-            "registration_driver": driver_name,
-            "mailbox": registration_outcome._browser_mailbox_snapshot(mailbox),
-            "registration_machine": machine.snapshot(),
-            "browser_diagnostics": diagnostics,
-            "proxy_audit": session._safe_proxy_audit(proxy_metadata),
-            "fingerprint_geo_audit": geo_audit,
-            "driver_capabilities": driver_capabilities(driver_name),
-        },
-    )
+def _pre_totp_probe_cfg(config: Mapping[str, Any], enroll_2fa: bool) -> Mapping[str, Any]:
+    """When post-2FA relogin will mint a fresh verified AT, do not multi-probe the AT that 2FA revokes."""
+    if not enroll_2fa:
+        return config
+    reg_raw = config.get("registration")
+    reg = dict(reg_raw) if isinstance(reg_raw, Mapping) else {}
+    reg["at_stability_probe_count"] = 1
+    reg["at_stability_probe_delay_seconds"] = 0
+    return {**config, "registration": reg}
+
+
+def _is_totp_challenge(*args: Any, **kwargs: Any) -> Any:
+    return _post_totp._is_totp_challenge(*args, **kwargs)
+
+
+def _relogin_has_live_session(*args: Any, **kwargs: Any) -> Any:
+    return _post_totp._relogin_has_live_session(*args, **kwargs)
+
+
+def _relogin_landing_tick(*args: Any, **kwargs: Any) -> Any:
+    return _post_totp._relogin_landing_tick(*args, **kwargs)
+
+
+def _wait_for_relogin_landing(*args: Any, **kwargs: Any) -> Any:
+    return _post_totp._wait_for_relogin_landing(*args, **kwargs)
+
+
+def _submit_browser_totp_challenge(*args: Any, **kwargs: Any) -> Any:
+    return _post_totp._submit_browser_totp_challenge(*args, **kwargs)
+
+
+def _relogin_failure(*args: Any, **kwargs: Any) -> Any:
+    return _post_totp._relogin_failure(*args, **kwargs)
+
+
+def _poll_post_totp_login_otp(*args: Any, **kwargs: Any) -> Any:
+    return _post_totp._poll_post_totp_login_otp(*args, **kwargs)
+
+
+def _acceptable_fresh_token(*args: Any, **kwargs: Any) -> Any:
+    return _post_totp._acceptable_fresh_token(*args, **kwargs)
+
+
+def _pull_fresh_post_totp_session(*args: Any, **kwargs: Any) -> Any:
+    return _post_totp._pull_fresh_post_totp_session(*args, **kwargs)
+
+
+def _mint_fresh_post_totp_session_token(*args: Any, **kwargs: Any) -> Any:
+    return _post_totp._mint_fresh_post_totp_session_token(*args, **kwargs)
+
+
+def _final_browser_at_gate(*args: Any, **kwargs: Any) -> Any:
+    return _post_totp._final_browser_at_gate(*args, **kwargs)
+
+
+def _preserved_trust_cookies(*args: Any, **kwargs: Any) -> Any:
+    return _post_totp._preserved_trust_cookies(*args, **kwargs)
+
+
+def _clear_auth_session_cookies_preserving_trust(*args: Any, **kwargs: Any) -> Any:
+    return _post_totp._clear_auth_session_cookies_preserving_trust(*args, **kwargs)
+
+
+def _in_page_me_status(*args: Any, **kwargs: Any) -> Any:
+    return _post_totp._in_page_me_status(*args, **kwargs)
+
+
+def _pre_totp_token_still_active(*args: Any, **kwargs: Any) -> Any:
+    return _post_totp._pre_totp_token_still_active(*args, **kwargs)
+
+
+def _refresh_post_totp_in_browser(*args: Any, **kwargs: Any) -> Any:
+    return _post_totp._refresh_post_totp_in_browser(*args, **kwargs)
+
+
+def _apply_post_totp_token_refresh(*args: Any, **kwargs: Any) -> Any:
+    return _post_totp._apply_post_totp_token_refresh(*args, **kwargs)
+
+
+def _enroll_and_refresh_post_totp(*args: Any, **kwargs: Any) -> Any:
+    return _post_totp._enroll_and_refresh_post_totp(*args, **kwargs)
+
+
+def _probe_browser_registration_token(*args: Any, **kwargs: Any) -> Any:
+    return _post_totp._probe_browser_registration_token(*args, **kwargs)
+
+
+def _assemble_final_browser_result(*args: Any, **kwargs: Any) -> Any:
+    return _result_assembly._assemble_final_browser_result(*args, **kwargs)
+
+
+def _finalize_browser_registration(*args: Any, **kwargs: Any) -> Any:
+    return _result_assembly._finalize_browser_registration(*args, **kwargs)
+
+
+def _browser_provider_failure_overrides(*args: Any, **kwargs: Any) -> Any:
+    return _result_assembly._browser_provider_failure_overrides(*args, **kwargs)
+
+
+def _handle_browser_registration_error(*args: Any, **kwargs: Any) -> Any:
+    return _result_assembly._handle_browser_registration_error(*args, **kwargs)
+
+
+def _handle_unexpected_browser_crash(*args: Any, **kwargs: Any) -> Any:
+    return _result_assembly._handle_unexpected_browser_crash(*args, **kwargs)
 
 
 def run_playwright_registration(**kwargs: Any) -> dict[str, Any]:

@@ -32,6 +32,7 @@ from __future__ import annotations
 import hashlib
 import logging
 import threading
+import time
 from collections.abc import Mapping
 from datetime import datetime
 from typing import Any
@@ -40,7 +41,6 @@ from zoneinfo import ZoneInfo
 from .. import geo as _geo
 from ..geo import clock as _clock
 from ..geo.profiles import MARKET_PROFILES, WINDOWS_TIMEZONE_BY_IANA
-from ..kernel.native_loader import load_native_module
 
 logger = logging.getLogger(__name__)
 
@@ -324,6 +324,11 @@ def shared_browser_profile_pool(config: Mapping[str, Any] | None = None) -> Brow
 _GEO_CACHE: dict[str, dict[str, Any]] = {}
 _GEO_CACHE_LIMIT = 512
 _GEO_CACHE_LOCK = threading.Lock()
+# Gateway-level geo memo: sticky-session URLs get a fresh session token per
+# lease, so keying geo probes by full URL misses on every attempt. Same gateway
+# exits in the same country pool; 5-minute TTL bounds exit-geo drift.
+_GATEWAY_GEO_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
+_GATEWAY_GEO_TTL_SECONDS = 300.0
 
 
 def _geo_probe_adapter(
@@ -367,6 +372,13 @@ def _proxy_cache_key(proxy: str) -> str:
     return normalize_proxy_url(proxy) or str(proxy or "")
 
 
+def _gateway_cache_key(proxy: str) -> str:
+    from ..proxy.entry import normalize_proxy_url, strip_session_id
+
+    normalized = normalize_proxy_url(proxy) or str(proxy or "")
+    return strip_session_id(normalized) if normalized else normalized
+
+
 def detect_proxy_exit_geo(
     proxy: str | None,
     *,
@@ -383,6 +395,12 @@ def detect_proxy_exit_geo(
     if not enabled or not proxy:
         return {}
     key = _proxy_cache_key(proxy)
+    gateway_key = _gateway_cache_key(proxy)
+    now = time.monotonic()
+    with _GEO_CACHE_LOCK:
+        hit = _GATEWAY_GEO_CACHE.get(gateway_key)
+        if hit and now - hit[0] < _GATEWAY_GEO_TTL_SECONDS and hit[1]:
+            return dict(hit[1])
     try:
         geo = _geo.shared_geo_resolver().resolve(
             key,
@@ -397,6 +415,10 @@ def detect_proxy_exit_geo(
         if len(_GEO_CACHE) >= _GEO_CACHE_LIMIT:
             _GEO_CACHE.clear()
         _GEO_CACHE[key] = dict(data)
+        if data:
+            if len(_GATEWAY_GEO_CACHE) >= _GEO_CACHE_LIMIT:
+                _GATEWAY_GEO_CACHE.clear()
+            _GATEWAY_GEO_CACHE[gateway_key] = (time.monotonic(), dict(data))
     return data
 
 
@@ -542,13 +564,6 @@ _HARDWARE_CONCURRENCY_RANGE = (1, 128)
 _DEVICE_MEMORY_RANGE = (1, 128)
 _DEVICE_PIXEL_RATIO_RANGE = (1.0, 4.0)
 
-_NATIVE_BROWSER_FINGERPRINT_VALIDATE = load_native_module(
-    "sms-registration-rs",
-    "sms_registration_rs.browser_fingerprint_validate",
-    "RUST_ANYTHING_UNIT_BROWSER_FINGERPRINT_VALIDATE",
-)
-_NATIVE_VALIDATE_BROWSER_PROFILE = getattr(_NATIVE_BROWSER_FINGERPRINT_VALIDATE, "validate_browser_profile", None)
-
 
 def _range_issue(profile: Mapping[str, Any], key: str, bounds: tuple[float, float]) -> list[str]:
     """Return an issue for ``key`` when it is present but out of range.
@@ -579,11 +594,9 @@ def validate_browser_profile(profile: Any) -> list[str]:
     """
     if not isinstance(profile, Mapping):
         return [f"profile must be a mapping, got {type(profile).__name__}"]
-    if _NATIVE_VALIDATE_BROWSER_PROFILE is not None and isinstance(profile, dict):
-        try:
-            return list(_NATIVE_VALIDATE_BROWSER_PROFILE(profile))
-        except TypeError:
-            pass
+    # Deliberately pure Python: the retired ``browser-fingerprint-validate-rs``
+    # unit measured 0.5x (PyO3 crossing + ``list[str]`` return cost more than
+    # the validation itself; 2026-12-20 deep scan).
     issues: list[str] = []
 
     language = str(profile.get("navigator_language") or "").strip()

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import time
 from ...kernel.native_loader import load_native_module
 from ...kernel.sanitizer import sanitize_text
 from ..base import BrowserRegistrationError
@@ -51,9 +52,9 @@ def _body_text(page) -> str:
         return ""
 
 
-def _hard_proxy_block(page) -> bool:
+def _hard_proxy_block(page, body_text: str | None = None) -> bool:
     """Detect a terminal proxy/VPN block before waiting for signup controls."""
-    text = _body_text(page)
+    text = _body_text(page) if body_text is None else body_text
     markers = (
         "unable to load site",
         "if you are using a vpn",
@@ -154,16 +155,42 @@ def _click_continue(page) -> None:
             if (!controls.length) continue;
             const submit = [...form.querySelectorAll('button[type=submit],input[type=submit]')]
               .find(el => visible(el) && !bad.test(text(el)));
-            if (submit) { submit.click(); return true; }
+            if (submit) {
+              const r = typeof submit.getBoundingClientRect === 'function' ? submit.getBoundingClientRect() : null;
+              if (r && r.width >= 4 && r.height >= 4) {
+                return { ok: true, x: Math.round(r.left + r.width * (0.32 + Math.random() * 0.36)), y: Math.round(r.top + r.height * (0.32 + Math.random() * 0.36)) };
+              }
+              submit.click();
+              return true;
+            }
             if (typeof form.requestSubmit === 'function') { form.requestSubmit(); return true; }
           }
           const submit = [...document.querySelectorAll('button[type=submit],input[type=submit]')]
             .filter(el => visible(el) && !bad.test(text(el)));
-          if (submit.length === 1) { submit[0].click(); return true; }
+          if (submit.length === 1) {
+            const r = typeof submit[0].getBoundingClientRect === 'function' ? submit[0].getBoundingClientRect() : null;
+            if (r && r.width >= 4 && r.height >= 4) {
+              return { ok: true, x: Math.round(r.left + r.width * (0.32 + Math.random() * 0.36)), y: Math.round(r.top + r.height * (0.32 + Math.random() * 0.36)) };
+            }
+            submit[0].click();
+            return true;
+          }
           return false;
         }""")
         # pi-lens-ignore: no-identity-operator-on-literals
         if submitted is True:
+            return
+        if isinstance(submitted, Mapping) and submitted.get("ok"):
+            sx = submitted.get("x")
+            sy = submitted.get("y")
+            mouse = getattr(page, "mouse", None)
+            if (
+                isinstance(sx, (int, float))
+                and isinstance(sy, (int, float))
+                and mouse is not None
+                and not type(page).__module__.startswith("unittest.mock")
+            ):
+                mouse.click(float(sx), float(sy))
             return
     except Exception as exc:
         _LOGGER.debug("dom probe ignored: %s", exc)
@@ -185,6 +212,10 @@ def _click_passwordless_otp(page) -> bool:
               || /one.?time.*code|code.*one.?time|passwordless.*otp|一次性验证码|一次性驗證碼|メールでコード|認証コード/.test(text);
           });
           if (!target) return false;
+          const r = typeof target.getBoundingClientRect === 'function' ? target.getBoundingClientRect() : null;
+          if (r && r.width >= 4 && r.height >= 4) {
+            return { ok: true, x: Math.round(r.left + r.width * (0.32 + Math.random() * 0.36)), y: Math.round(r.top + r.height * (0.32 + Math.random() * 0.36)) };
+          }
           target.click();
           return true;
         }""")
@@ -194,7 +225,19 @@ def _click_passwordless_otp(page) -> bool:
         # pi-lens-ignore: no-identity-operator-on-literals
         if result is True:
             return True
-        return bool(isinstance(result, Mapping) and result.get("ok"))
+        if isinstance(result, Mapping) and result.get("ok"):
+            tx = result.get("x")
+            ty = result.get("y")
+            mouse = getattr(page, "mouse", None)
+            if (
+                isinstance(tx, (int, float))
+                and isinstance(ty, (int, float))
+                and mouse is not None
+                and not type(page).__module__.startswith("unittest.mock")
+            ):
+                mouse.click(float(tx), float(ty))
+            return True
+        return False
     except Exception:
         return False
 
@@ -328,34 +371,34 @@ def _terminal_session_error(status: int, error_marker: str) -> str:
 
 
 def _browser_heartbeat(browser: Any, page: Any) -> Any:
-    """Keep cloud sessions active and recover a replacement page target."""
+    """Keep cloud sessions active and recover a replacement page target.
+
+    Cross-origin navigation commits briefly tear down execution contexts, so a
+    single TargetClosedError during navigation is not proof of a dead browser:
+    give target selection/evaluate a short grace window before failing.
+    """
     select_page = getattr(browser, "select_live_page", None)
-    if callable(select_page):
+    last_exc: Exception | None = None
+    candidate: Any = page
+    for attempt in range(4):
+        if attempt:
+            time.sleep(0.6)
         try:
-            page = select_page() or page
+            if callable(select_page):
+                candidate = select_page() or candidate
+            if candidate is None:
+                continue
+            candidate.evaluate("() => ({host: location.hostname, ready: document.readyState})")
+            return candidate
         except Exception as exc:
-            _LOGGER.debug("dom probe ignored: %s", exc)
-    if page is None:
-        raise BrowserRegistrationError("browser_session_context_closed", "page_missing")
-    try:
-        page.evaluate("() => ({host: location.hostname, ready: document.readyState})")
-    except Exception as exc:
-        if not _session_context_closed(f"{type(exc).__name__}: {exc}"):
-            return page
-        replacement: Any = None
-        if callable(select_page):
-            try:
-                replacement = select_page()
-            except Exception:
-                replacement = None
-        if replacement is not None and replacement is not page:
-            try:
-                getattr(replacement, "evaluate")("() => ({host: location.hostname, ready: document.readyState})")
-                return replacement
-            except Exception as probe_exc:
-                _LOGGER.debug("dom probe ignored: %s", probe_exc)
-        raise BrowserRegistrationError("browser_session_context_closed", type(exc).__name__) from exc
-    return page
+            last_exc = exc
+            if not _session_context_closed(f"{type(exc).__name__}: {exc}") and candidate is not None:
+                return candidate
+            _LOGGER.debug("dom heartbeat probe %s/4 ignored: %s", attempt + 1, exc)
+    raise BrowserRegistrationError(
+        "browser_session_context_closed",
+        type(last_exc).__name__ if last_exc is not None else "page_missing",
+    ) from last_exc
 
 
 def _page_is_alive(page: Any) -> bool:

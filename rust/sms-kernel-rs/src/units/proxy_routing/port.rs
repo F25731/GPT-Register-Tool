@@ -3,17 +3,10 @@
 
 #![forbid(unsafe_code)]
 
-use std::sync::OnceLock;
-
-use fancy_regex::Regex as FancyRegex;
-use regex::Regex;
 use serde_json::{Map, Value, json};
 
-use crate::units::normalize_proxy_url::port::{
-    infer_region, normalize_proxy_url, normalize_proxy_url_batch,
-};
-use sms_py_common::proxy::{parse_split_port, py_urlsplit_parts};
-use sms_py_common::pytext::{is_py_value_truthy, percent_decode, py_str_bridge_val, py_trim};
+use crate::units::normalize_proxy_url::port::normalize_proxy_url_batch;
+use sms_py_common::pytext::{is_py_value_truthy, py_str_bridge_val, py_trim};
 
 fn as_map(value: &Value) -> Option<&Map<String, Value>> {
     let Value::Object(map) = value else {
@@ -152,8 +145,21 @@ pub fn canonical_payment_pools(config: &Value) -> Result<Option<Value>, String> 
     })
 }
 
-/// Port of `proxy_pool_for` (`sms_tool/proxy/routing.py:88`).
-pub fn proxy_pool_for(config: &Value, lane: &str) -> Result<Vec<String>, String> {
+/// Per-lane key aliases, in lookup order. `health_proxies` wins over `proxy`.
+fn lane_pool_aliases(lane: &str) -> Vec<&'static str> {
+    match lane {
+        "browser_registration" => vec!["browser_pool", "browser_registration_pool"],
+        "protocol_registration" => vec!["protocol_pool", "protocol_registration_pool"],
+        "liveness" => vec!["liveness_pool", "quota_pool", "liveness"],
+        "relogin" => vec!["relogin_pool", "relogin", "liveness_pool", "liveness"],
+        "promotion" => vec!["promotion_pool", "promotion"],
+        "health_browser" => vec!["browser_pool", "browser", "browser_verification_pool"],
+        _ => Vec::new(),
+    }
+}
+
+/// The pool `lane` declares under its own keys, with no fallback chain.
+fn declared_lane_pool(config: &Value, lane: &str) -> Result<Vec<String>, String> {
     if let Some(canonical) = canonical_lane_pool(config, lane)?
         && !canonical.is_empty()
     {
@@ -163,20 +169,11 @@ pub fn proxy_pool_for(config: &Value, lane: &str) -> Result<Vec<String>, String>
     let proxy = section(config_map, "proxy");
     let health = section(config_map, "account_health");
     let health_proxies = section(health, "proxies");
-
-    let aliased: &[&str] = match lane {
-        "browser_registration" => &["browser_pool", "browser_registration_pool"],
-        "protocol_registration" => &["protocol_pool", "protocol_registration_pool"],
-        "liveness" => &["liveness_pool", "quota_pool", "liveness"],
-        "relogin" => &["relogin_pool", "relogin", "liveness_pool", "liveness"],
-        "promotion" => &["promotion_pool", "promotion"],
-        "health_browser" => &["browser_pool", "browser", "browser_verification_pool"],
-        _ => &[],
-    };
+    let aliased = lane_pool_aliases(lane);
     let keys: Vec<&str> = if aliased.is_empty() {
         vec![lane]
     } else {
-        aliased.to_vec()
+        aliased
     };
     for key in keys {
         let values = parse_lane_value(health_proxies.and_then(|map| map.get(key)))?;
@@ -188,6 +185,18 @@ pub fn proxy_pool_for(config: &Value, lane: &str) -> Result<Vec<String>, String>
             return Ok(values);
         }
     }
+    Ok(Vec::new())
+}
+
+/// Port of `proxy_pool_for` (`sms_tool/proxy/routing.py:88`).
+pub fn proxy_pool_for(config: &Value, lane: &str) -> Result<Vec<String>, String> {
+    let declared = declared_lane_pool(config, lane)?;
+    if !declared.is_empty() {
+        return Ok(declared);
+    }
+    let config_map = as_map(config);
+    let proxy = section(config_map, "proxy");
+    let health = section(config_map, "account_health");
 
     let proxy_get = |key: &str| proxy.and_then(|map| map.get(key));
     let health_get = |key: &str| health.and_then(|map| map.get(key));
@@ -231,6 +240,16 @@ pub fn proxy_pool_for(config: &Value, lane: &str) -> Result<Vec<String>, String>
         if !values.is_empty() {
             return Ok(values);
         }
+        if lane != "health_browser" {
+            // The protocol-registration lane owns the signup egress the health
+            // lanes reuse (operator decision 2026-08-29). Reading its declared
+            // pool here keeps liveness_pool / promotion_pool from restating the
+            // same list a third time (2026-12-30: three keys, one value).
+            let shared = declared_lane_pool(config, "protocol_registration")?;
+            if !shared.is_empty() {
+                return Ok(shared);
+            }
+        }
         let mut values = parse_lane_value(proxy_get("registration"))?;
         for item in parse_lane_value(proxy_get("pool"))? {
             if !values.contains(&item) {
@@ -243,185 +262,6 @@ pub fn proxy_pool_for(config: &Value, lane: &str) -> Result<Vec<String>, String>
         return parse_lane_value(proxy_get("default"));
     }
     Ok(Vec::new())
-}
-
-struct SessionRegexes {
-    user_sid: FancyRegex,
-    rola_sid: FancyRegex,
-    kookeey_pw: Regex,
-}
-
-fn session_regexes() -> Result<&'static SessionRegexes, String> {
-    static CACHE: OnceLock<Result<SessionRegexes, String>> = OnceLock::new();
-    CACHE
-        .get_or_init(|| {
-            Ok(SessionRegexes {
-                user_sid: FancyRegex::new(
-                    r"(?i)(?:(?<=-sid-)|(?<=_sid_)|(?<=-sess-)|(?<=_sess-)|(?<=-sessid-)|(?<=_sessid_)|(?<=-session-)|(?<=_session_))[A-Za-z0-9]+(?=[_-]|\n?\z)",
-                )
-                .map_err(|e| format!("ValueError: {e}"))?,
-                rola_sid: FancyRegex::new(
-                    r"(?<=_)[A-Za-z0-9]+(?=-(?:region|geo|country)-[A-Za-z]{2}(?=[_:]|\n?\z))",
-                )
-                .map_err(|e| format!("ValueError: {e}"))?,
-                kookeey_pw: Regex::new(
-                    r"\A(?P<base>.+?)-(?P<cc>[A-Za-z]{2})-(?P<sid>[A-Za-z0-9]+)-(?P<ttl>\d+[smhd])\n?\z",
-                )
-                .map_err(|e| format!("ValueError: {e}"))?,
-            })
-        })
-        .as_ref()
-        .map_err(Clone::clone)
-}
-
-fn session_parts(username: &str, password: &str) -> Result<(String, String), String> {
-    let regexes = session_regexes()?;
-    let username = percent_decode(username);
-    let password = percent_decode(password);
-    if let Some(found) = regexes
-        .user_sid
-        .find(&username)
-        .map_err(|e| format!("RuntimeError: {e}"))?
-    {
-        return Ok(("username_sid".to_string(), found.as_str().to_string()));
-    }
-    if let Some(found) = regexes
-        .rola_sid
-        .find(&username)
-        .map_err(|e| format!("RuntimeError: {e}"))?
-    {
-        return Ok(("rola_sid".to_string(), found.as_str().to_string()));
-    }
-    if let Some(caps) = regexes.kookeey_pw.captures(&password)
-        && let Some(sid) = caps.name("sid")
-    {
-        return Ok(("password_sid".to_string(), sid.as_str().to_string()));
-    }
-    Ok((String::new(), String::new()))
-}
-
-/// Port of `proxy_affinity` (`sms_tool/proxy/routing.py:290`).
-pub fn proxy_affinity(proxy: Option<String>, pool_index: i64) -> Result<Value, String> {
-    let normalized = normalize_proxy_url(proxy, "http".to_string())?;
-    if normalized.is_empty() {
-        return Ok(Value::Object(Map::new()));
-    }
-    let parts = py_urlsplit_parts(&normalized)?;
-    let port = parse_split_port(parts.raw_port.as_deref())?;
-    let (session_kind, session_id) = session_parts(&parts.username, &parts.password)?;
-    let scheme = if parts.scheme.is_empty() {
-        "http".to_string()
-    } else {
-        parts.scheme.clone()
-    };
-    let host = parts.hostname.to_lowercase();
-    let country = infer_region(normalized)?;
-    let mut out = Map::new();
-    out.insert(
-        "pool_index".to_string(),
-        json!(if pool_index >= 0 { pool_index } else { -1 }),
-    );
-    out.insert("scheme".to_string(), json!(scheme.to_lowercase()));
-    out.insert("host".to_string(), json!(host));
-    out.insert("port".to_string(), json!(port.map(i64::from).unwrap_or(0)));
-    out.insert("country".to_string(), json!(country));
-    out.insert("session_kind".to_string(), json!(session_kind));
-    out.insert("session_id".to_string(), json!(session_id));
-    Ok(Value::Object(out))
-}
-
-fn parse_py_int_str(raw: &str) -> Option<i64> {
-    let text = py_trim(raw);
-    if text.is_empty() {
-        return None;
-    }
-    let (neg, body) = if let Some(rest) = text.strip_prefix('-') {
-        (true, rest)
-    } else if let Some(rest) = text.strip_prefix('+') {
-        (false, rest)
-    } else {
-        (false, text)
-    };
-    if body.is_empty() || body.starts_with('_') || body.ends_with('_') || body.contains("__") {
-        return None;
-    }
-    let mut digits = String::with_capacity(body.len());
-    for ch in body.chars() {
-        if ch == '_' {
-            continue;
-        }
-        if !ch.is_ascii_digit() {
-            return None;
-        }
-        digits.push(ch);
-    }
-    if digits.is_empty() {
-        return None;
-    }
-    let text = if neg { format!("-{digits}") } else { digits };
-    text.parse().ok()
-}
-
-fn as_py_int(value: Option<&Value>, default: i64) -> i64 {
-    let Some(value) = value else {
-        return default;
-    };
-    match value {
-        Value::Null => default,
-        Value::Bool(flag) => i64::from(*flag),
-        Value::Number(number) => {
-            if let Some(i) = number.as_i64() {
-                i
-            } else if let Some(u) = number.as_u64() {
-                i64::try_from(u).unwrap_or(default)
-            } else if let Some(f) = number.as_f64() {
-                if f.is_finite() {
-                    f.trunc() as i64
-                } else {
-                    default
-                }
-            } else {
-                default
-            }
-        }
-        Value::String(text) => parse_py_int_str(text).unwrap_or(default),
-        _ => default,
-    }
-}
-
-fn truthy_str(value: Option<&Value>, fallback: &str) -> String {
-    match value {
-        Some(v) if is_py_value_truthy(v) => py_str_bridge_val(v),
-        _ => fallback.to_string(),
-    }
-}
-
-/// Port of `_endpoint_matches` (`sms_tool/proxy/routing.py:346`).
-pub fn endpoint_matches(proxy: &str, affinity: &Value) -> Result<bool, String> {
-    if proxy.is_empty() {
-        return Ok(false);
-    }
-    let parts = py_urlsplit_parts(proxy)?;
-    let affinity_map = as_map(affinity);
-    let scheme = if parts.scheme.is_empty() {
-        "http"
-    } else {
-        parts.scheme.as_str()
-    };
-    let affinity_scheme =
-        truthy_str(affinity_map.and_then(|map| map.get("scheme")), "http").to_lowercase();
-    if scheme.to_lowercase() != affinity_scheme {
-        return Ok(false);
-    }
-    let host = parts.hostname.to_lowercase();
-    let affinity_host = truthy_str(affinity_map.and_then(|map| map.get("host")), "").to_lowercase();
-    if host != affinity_host {
-        return Ok(false);
-    }
-    let port = parse_split_port(parts.raw_port.as_deref())?;
-    let port_value = port.map(i64::from).unwrap_or(0);
-    let affinity_port = as_py_int(affinity_map.and_then(|map| map.get("port")), 0);
-    Ok(port_value == affinity_port)
 }
 
 fn normalize_mailbox_proxy_raw(value: Option<&Value>) -> String {

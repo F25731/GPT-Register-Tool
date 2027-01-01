@@ -343,9 +343,16 @@ def select_proxy_from_pool(
             raw_pool = []
     candidates = list(dict.fromkeys(normalize_proxy_url(item) for item in raw_pool))
     if state is not None and candidates:
-        # Prefer healthy proxies and skip ones still in their failure cooldown;
-        # fall back to raw order if every candidate is cooling down.
-        candidates = state.rank(stage, candidates, country=expected) or candidates
+        # Prefer healthy proxies and skip ones still in their failure cooldown.
+        # An empty rank means every candidate is cooling down. Falling back to
+        # raw order there re-probed the whole pool on every account: 测活(5) on
+        # 2026-12-30 recorded 10 identical HTTP 502 probes per account against a
+        # 10-entry pool that was already known dead. Fail fast instead; callers
+        # already treat an empty selection as "no proxy available".
+        ranked = state.rank(stage, candidates, country=expected)
+        if not ranked:
+            return "", []
+        candidates = ranked
     attempts: list[dict[str, Any]] = []
     for base in candidates:
         candidate = rotate_proxy_session(base, expected)
@@ -459,7 +466,7 @@ class StageProxies(Mapping[str, str]):
         """Copy with every non-empty entry of ``values`` winning.
 
         Empty means "not supplied", which is the same rule
-        ``_resolve_stage_proxy`` applies to its explicit argument -- a caller that
+        the stage-proxy resolution applies to its explicit argument -- a caller that
         passes ``checkout_proxy=""`` must not blank a configured stage.
         """
         source: Mapping = values if isinstance(values, Mapping) else {}
@@ -590,100 +597,4 @@ def _proxies_from_config(cfg: dict, checkout_country: str = "", target_country: 
         payment_method=payment_method,
         confirm=confirm,
         approve=approve,
-    )
-
-
-def _stage_proxy_is_configured(paypal_cfg: dict, *keys: str) -> bool:
-    _raw_stage_proxies: object = paypal_cfg.get("stage_proxies")
-    stage_proxies: dict = _raw_stage_proxies if isinstance(_raw_stage_proxies, dict) else {}
-    return any(str(stage_proxies.get(key) or "").strip() for key in keys)
-
-
-def _resolve_stage_proxy(
-    explicit_stage_proxy: Any,
-    single_proxy: Any,
-    configured_proxy: Any,
-    configured: bool,
-    single_proxy_overrides: bool,
-) -> str:
-    explicit_value = str(explicit_stage_proxy or "").strip()
-    if explicit_value:
-        return explicit_value
-    single_value = str(single_proxy or "").strip()
-    configured_value = str(configured_proxy or "").strip()
-    if single_proxy_overrides and single_value:
-        return single_value
-    if configured and configured_value:
-        return configured_value
-    return single_value or configured_value
-
-
-def configured_stage_keys(paypal_cfg: Any) -> frozenset[str]:
-    """Stage names whose proxy is written literally in ``paypal.stage_proxies``.
-
-    The gate ``_resolve_stage_proxy`` calls ``configured`` exists so a
-    *ranked pool* value cannot silently outrank an explicitly supplied single
-    proxy: only a stage the operator actually wrote down may win. Reading the
-    raw section once produces the same answer as calling
-    ``_stage_proxy_is_configured`` per stage with that stage's key aliases.
-    """
-    source: Mapping = paypal_cfg if isinstance(paypal_cfg, Mapping) else {}
-    raw: object = source.get("stage_proxies")
-    stage_proxies: Mapping = raw if isinstance(raw, Mapping) else {}
-    return frozenset(key for key, value in stage_proxies.items() if str(value or "").strip())
-
-
-def resolve_stage_proxies(
-    configured: StageProxies,
-    explicit: StageProxies,
-    *,
-    single_proxy: Any = None,
-    provider_argument: Any = None,
-    configured_keys: frozenset[str] | set[str] = frozenset(),
-    single_proxy_overrides: bool = False,
-) -> StageProxies:
-    """Resolve every egress stage from (explicit, single, configured) values.
-
-    Precedence per stage, unchanged from the inline block this replaced:
-
-    1. the stage's own keyword (``checkout_proxy=...`` / ``StageProxies.checkout``);
-    2. the single ``proxy=...`` when ``explicit_proxy_overrides_stage_proxies`` is on;
-    3. the configured value, but only for a stage the operator wrote down;
-    4. the single ``proxy`` (or, for the stages the flow derives from the
-       provider, the resolved provider).
-
-    ``promotion`` is deliberately opt-in: it never falls back to the single
-    proxy, because a promotion update from the wrong region is worse than none.
-    """
-    single = str(single_proxy or "").strip()
-    provider_single = str(provider_argument or "").strip() or single
-
-    def _stage(stage: str, single_value: str, configured_value: str, *flag_keys: str) -> str:
-        return _resolve_stage_proxy(
-            explicit[stage],
-            single_value,
-            configured_value,
-            any(key in configured_keys for key in flag_keys),
-            single_proxy_overrides,
-        )
-
-    checkout = _stage("checkout", single, configured["checkout"], "checkout")
-    provider = _stage("provider", single, configured["provider"], "provider", "stripe_init")
-    provider_value = str(provider or "").strip()
-    stripe_init = _stage("stripe_init", provider_single, configured["stripe_init"] or provider_value, "stripe_init")
-    payment_method = _stage(
-        "payment_method", provider_single, configured["payment_method"] or provider_value, "payment_method"
-    )
-    confirm = _stage("confirm", provider_single, configured["confirm"] or provider_value, "confirm")
-    approve = _stage("approve", single, configured["approve"], "approve", "confirm")
-    promotion = explicit["promotion"] or configured["promotion"]
-
-    return StageProxies(
-        checkout=str(checkout or "").strip(),
-        promotion=str(promotion or "").strip(),
-        provider=provider_value,
-        stripe_init=str(stripe_init or provider_value).strip(),
-        payment_method=str(payment_method or provider_value).strip(),
-        confirm=str(confirm or provider_value).strip(),
-        approve=str(approve or "").strip(),
     )

@@ -22,7 +22,24 @@ workflow or a change to persisted state.
 auth, OTP, account and outcome groups. Flat field access is a transitional
 compatibility view of the same storage, not a second copy. Checkpoint schemas
 remain unchanged. New stage code should consume the smallest group it
-needs. Full immutable stage input/output migration remains future work.
+needs.
+
+`registration/stage_contracts.py` declares explicit per-stage `Inputs` /
+`Outputs` frozen dataclasses (generated from `STAGE_FIELD_SPECS`) for the
+twelve production stages; `runtime.stage_inputs(state)` /
+`runtime.stage_outputs(state)` return the snapshots and
+`RegistrationStageRunner.run_stage` records the pair on `last_stage_io` only
+when constructed with `record_stage_io=True` (off in production, on in tests).
+`tests/registration/test_stage_contracts.py` pins that every declared field
+exists and that each stage module's runtime attribute accesses stay inside its
+contracts. `RegistrationEmailWorkflow` remains the composition root; the
+runtime object keeps the group storage the stages share.
+
+Stage-local scratch fields that only one stage module writes and reads
+(`signup_dump`, `signup_lane`, `reg_response`, `otp_issued_after`,
+`otp_send_dump`, `oauth_result`) live in the separate `RegistrationStageLocal`
+group (`runtime.stage_local`) rather than in the six cross-stage groups; the
+flat compatibility properties still address the same storage.
 
 `RegistrationStageRunner.run_stage` is the only stage execution Seam. Each stage
 mutates the same `RegistrationRuntimeState`; there is no test-only dict-delta
@@ -69,8 +86,16 @@ parameter is annotated with `RegistrationEmailWorkflow` under `TYPE_CHECKING`,
 so a type-only import avoids the runtime cycle while the type checker still
 validates every attribute and delegate the stage touches. The bootstrap/identity/auth/register split (2026-10-24) moved their bodies —
 and `_apply_protocol_fingerprint` with them — into those four modules;
-`handlers.py` keeps the stage order, the lifecycle and thin delegates, plus a
-re-export of the fingerprint helper for its historical import path.
+`handlers.py` keeps the lifecycle and thin delegates, plus a
+re-export of the fingerprint helper for its historical import path. The
+post-bootstrap sequence (including post-create tail order for outcome, OAuth,
+TOTP, warm-up and finalize) is owned once by `state.py::PROTOCOL_PIPELINE` and
+executed via `run_protocol_pipeline` by both `handlers.run` and
+`resume_post_create`; resumed-only step guards and session restoration hooks
+stay in `resume.py`. Since 2026-12-31 that tuple also leads with the
+`SENTINEL` / `IDENTITY_READY` stages `bootstrap_stages.bootstrap` used to run
+inline, so the pipeline is the one declared stage order (bootstrap now ends at
+`MAILBOX_READY`).
 
 ## Browser drivers
 
@@ -80,10 +105,18 @@ the existing import/factory Interface; `managed.py` owns engine/API lifecycle,
 Per-engine implementations remain together in `managed.py`; extracting each
 engine separately is not required for the current Interface.
 
-The process-wide browser pool key includes a hash of the injected runtime
-configuration. Changing driver credentials or process launch settings rebuilds
-the pool; a resident relaunch never falls back to the first invocation's stale
-configuration.
+The process-wide browser pool is only used for drivers with
+`supports_context_reuse=True` (currently `playwright`). Its key hashes the
+selected driver's launch section (`registration.drivers.<driver>`), not the
+whole runtime config: changing that driver section or process knobs rebuilds
+the pool, while unrelated config changes (mailboxes, endpoints) leave the pool
+alone. `close()` only closes idle residents immediately; a resident still in
+use by another thread closes when its session exits. Non-reuse and cloud
+drivers open an ephemeral per-account session directly, and local profiles use
+auto-cleaned temporary contexts unless `persist_profile_per_account: true` is
+set. Browser pre-launch admission uses the cross-process `browser_slot` gate
+group (default cap 4), switching to the `auth` gate at `AUTH_FLOW` so browser
+cold starts never serialize on the singleton protocol `auth` cap.
 
 Browser hardware fingerprints come from the built-in
 `BROWSER_PROFILE_POOL`. `registration.browser_profile_pool` is rejected rather
@@ -107,6 +140,15 @@ browser's emitted fingerprint. A preflight observation is a sample of the
 pool slot, not proof of this attempt's rotated exit. A missing fingerprint
 on a resumed post-create checkpoint also remains `unknown`. A country match
 does not establish that timezone or language matches.
+
+A **reused preflight verdict only skips the geo probe when it carries a
+measured `country_code`** (`registration_network_preflight` reads it from the
+edge's `cf-ipcountry` header).  When the header is absent the verdict still
+proves reachability, but reusing it as the exit observation left
+`actual_country` empty on every attempt — the 2026-12-20 scan measured 699/699
+`egress_country_consistency: unknown` from 12-12 to 12-19 and the exit-IP
+interleave inert — so `_select_static_registration_pool` falls through to
+`probe_proxy_with_scheme_detection` for those candidates.
 
 Camoucat removes only a profile created by its own `mkdtemp`. User-supplied
 profile directories are never removed. A successful `keep_browser_open` run

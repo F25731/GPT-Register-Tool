@@ -85,6 +85,12 @@ class PlaywrightBrowserSession:
         else:
             self.viewport = {"width": DEFAULT_VIEWPORT_WIDTH, "height": DEFAULT_VIEWPORT_HEIGHT}
         self._persistent = bool(self.user_data_dir)
+        # True only when Playwright's local APIRequestContext shares the browser's
+        # own proxy/TLS egress. Remote CDP drivers (connect_over_cdp) MUST set this
+        # False because context.request executes inside the local Playwright Node.js
+        # subprocess on the operator's host IP & OpenSSL stack, bypassing the cloud
+        # browser's residential proxy tunnel and Client Hints.
+        self._request_context_uses_session_egress: bool = True
         self._proxy_closer: Callable[[], None] | None = None
         self._playwright = None
         self.browser = None
@@ -320,11 +326,14 @@ class PlaywrightBrowserSession:
                 return 40
             return 0
 
-        self.page = max(reversed(candidates), key=score)
-        try:
-            self.page.bring_to_front()
-        except Exception as exc:
-            _LOGGER.debug("browser session probe/cleanup ignored: %s", exc)
+        chosen = max(reversed(candidates), key=score)
+        changed = chosen is not self.page
+        self.page = chosen
+        if changed:
+            try:
+                self.page.bring_to_front()
+            except Exception as exc:
+                _LOGGER.debug("browser session probe/cleanup ignored: %s", exc)
         return self.page
 
     @staticmethod
@@ -343,7 +352,7 @@ class PlaywrightBrowserSession:
                 continue
         return False
 
-    def ensure_chatgpt_context(self, *, auto_jump_wait: int = 15) -> bool:
+    def ensure_chatgpt_context(self, *, auto_jump_wait: int = 15, goto_timeout_ms: int | None = None) -> bool:
         """Wait for OAuth's callback page/window before opening ChatGPT."""
         if self.page is None:
             return False
@@ -356,11 +365,17 @@ class PlaywrightBrowserSession:
                 _LOGGER.debug("browser session probe/cleanup ignored: %s", exc)
             if self.switch_to_chatgpt_page():
                 return True
-            if time.monotonic() >= deadline:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
                 break
-            time.sleep(1)
+            time.sleep(min(1.0, remaining))
+        nav_timeout = (
+            self.timeout_ms
+            if goto_timeout_ms is None
+            else max(1000, min(int(self.timeout_ms or 90_000), int(goto_timeout_ms)))
+        )
         try:
-            self.page.goto(endpoints.CHATGPT_ORIGIN, wait_until="domcontentloaded", timeout=self.timeout_ms)
+            self.page.goto(endpoints.CHATGPT_ORIGIN, wait_until="domcontentloaded", timeout=nav_timeout)
         except Exception:
             try:
                 self.page.evaluate("window.stop()")
@@ -377,10 +392,24 @@ class PlaywrightBrowserSession:
         cookies = []
         for base in (chat_base, auth_base):
             parsed = urlsplit(str(base or ""))
+            host = str(parsed.hostname or "").strip().lower()
             if parsed.scheme and parsed.netloc:
-                cookies.append(
-                    {"name": "oai-did", "value": str(device_id), "url": f"{parsed.scheme}://{parsed.netloc}/"}
-                )
+                if host == "openai.com" or host.endswith(".openai.com"):
+                    # Share oai-did across auth.openai.com AND sentinel.openai.com
+                    # (matching sentinel_tokens.set_oai_did_cookie's .openai.com wildcard).
+                    cookies.append(
+                        {
+                            "name": "oai-did",
+                            "value": str(device_id),
+                            "domain": ".openai.com",
+                            "path": "/",
+                            "secure": parsed.scheme == "https",
+                        }
+                    )
+                else:
+                    cookies.append(
+                        {"name": "oai-did", "value": str(device_id), "url": f"{parsed.scheme}://{parsed.netloc}/"}
+                    )
         if cookies:
             self.context.add_cookies(cookies)
 
@@ -390,6 +419,7 @@ class PlaywrightBrowserSession:
         *,
         timeout_ms: int = 20_000,
         headers: Mapping[str, str] | None = None,
+        context_timeout_ms: int | None = None,
     ) -> dict[str, Any]:
         self.select_live_page()
         if self.page is None:
@@ -398,7 +428,11 @@ class PlaywrightBrowserSession:
         is_chatgpt_session = self._is_chatgpt_url(str(url or "")) and parsed.path.rstrip("/") == "/api/auth/session"
         request_context = getattr(self.context, "request", None) if self.context is not None else None
         request_payload: dict[str, Any] | None = None
-        if is_chatgpt_session and request_context is not None:
+        if (
+            is_chatgpt_session
+            and request_context is not None
+            and bool(getattr(self, "_request_context_uses_session_egress", True))
+        ):
             try:
                 response = request_context.get(str(url), timeout=int(timeout_ms))
                 text = response.text()
@@ -430,8 +464,17 @@ class PlaywrightBrowserSession:
             # NextAuth error into a misleading empty 200 response.
             if status >= 400 or marker.strip():
                 return request_payload
-        if is_chatgpt_session and not self.ensure_chatgpt_context():
-            return {"status": 0, "body": {"error": "chatgpt_context_unavailable"}}
+        if is_chatgpt_session:
+            ready = (
+                self.ensure_chatgpt_context()
+                if context_timeout_ms is None
+                else self.ensure_chatgpt_context(
+                    auto_jump_wait=max(1, min(15, int(context_timeout_ms) // 1000)),
+                    goto_timeout_ms=max(1000, int(context_timeout_ms)),
+                )
+            )
+            if not ready:
+                return {"status": 0, "body": {"error": "chatgpt_context_unavailable"}}
         # Same-origin requirement for browser-side API calls.  select_live_page()
         # above may have adopted a leftover OTP/verify tab (higher score than the
         # chatgpt.com tab), which makes Firefox-based drivers (camoucat) block the

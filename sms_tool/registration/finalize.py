@@ -237,9 +237,47 @@ def populate_failure_audit_fields(workflow: RegistrationWorkflow, result: dict[s
         result["sentinel_version"] = _sentinel_version()
 
 
+def _set_password_after_otp_fallback(workflow: RegistrationWorkflow) -> str:
+    """Set the password on an OTP-fallback account and return it ("" on failure)."""
+    from ..accounts.password_set import PasswordSetRequest, set_account_password_one
+
+    s = workflow.runtime
+    if not (getattr(s, "password_fallback_after_otp", False) is True and s.success and not s.existing_account):
+        return ""
+    email = str(s.username or "").strip().lower()
+    mailbox = dict(workflow.r._mailbox_snapshot(s.mailbox) or {})
+    mailbox["email"] = email
+    otp_timeout = s.email_cfg.get("otp_timeout") if isinstance(s.email_cfg, dict) else None
+    timeout_value = int(otp_timeout) if isinstance(otp_timeout, (int, float)) and otp_timeout > 0 else 300
+    request = PasswordSetRequest(workers=1, force=True, proxy=str(s.proxy or "") or None, otp_timeout=timeout_value)
+    new_password = s.password or ""
+    try:
+        outcome = set_account_password_one(mailbox, request, password=new_password or None)
+    except (OSError, RuntimeError, ValueError, TypeError, KeyError) as exc:
+        _emit(_LOGGER, "  [Password] fallback password-set raised: %s", describe_exception(exc))
+        s.registration_warning = _append_warning(s.registration_warning, "password_set_after_fallback_error")
+        return ""
+    if outcome.get("ok"):
+        _emit(_LOGGER, "  [Password] fallback password set via %s", outcome.get("mode", "reset"))
+        return new_password
+    error = str(outcome.get("error") or "password_set_failed")[:120]
+    _emit(_LOGGER, "  [Password] fallback password-set failed: %s", error)
+    s.registration_warning = _append_warning(s.registration_warning, f"password_set_after_fallback_failed:{error}")
+    return ""
+
+
+def _append_warning(existing: str, addition: str) -> str:
+    existing = str(existing or "").strip()
+    return f"{existing},{addition}" if existing else addition
+
+
 def finalize(workflow: RegistrationWorkflow) -> dict[str, Any]:
     r = workflow.r
     s = workflow.runtime
+    resolved_password = _set_password_after_otp_fallback(workflow)
+    if resolved_password:
+        s.password = resolved_password
+        s.password_unknown = False
 
     fingerprint = current_auth_fingerprint()
     token_telemetry = _token_telemetry.access_token_telemetry(s.access_token)
@@ -259,6 +297,7 @@ def finalize(workflow: RegistrationWorkflow) -> dict[str, Any]:
         device_id=s.device_id,
         auth_session_logging_id=s.session_logging_id,
     )
+    geo_meta = workflow._fingerprint_geo_metadata()
     result = build_registration_result(
         success=s.success,
         registration_mode=s.registration_mode,
@@ -295,12 +334,20 @@ def finalize(workflow: RegistrationWorkflow) -> dict[str, Any]:
         totp_secret=s.totp_secret or "",
         twofa_enrollment=s.twofa_result or {"ok": False, "reason": "skipped"},
         registration_success_basis="at_http_200" if s.success else "",
-        registration_country=_proxy_entry.infer_proxy_country(s.proxy),
+        registration_country=_proxy_entry.resolve_registration_country(
+            s.proxy,
+            measured_country=str(geo_meta.get("exit_country") or ""),
+            affinity_country=str(
+                identity_context.get("geo_country")
+                or (identity_context.get("proxy_affinity") or {}).get("country")
+                or ""
+            ),
+        ),
         registration_warning=s.registration_warning,
         post_registration_ready=s.post_registration_ready,
         mailbox_snapshot=r._mailbox_snapshot(s.mailbox),
         proxy_audit=workflow.proxy_metadata,
-        fingerprint_geo_audit=workflow._fingerprint_geo_metadata(),
+        fingerprint_geo_audit=geo_meta,
         device_identity=getattr(workflow, "device_identity", {}),
         extra={
             "registration_driver": "protocol",

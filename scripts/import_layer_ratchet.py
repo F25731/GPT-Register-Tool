@@ -101,6 +101,7 @@ SUBPACKAGES = (
     "registration",
     "payment",
     "mailbox",
+    "mailbox_vocab",
     "proxy",
     "accounts",
     "auth_flow",
@@ -114,6 +115,7 @@ SUBPACKAGES = (
     "registration_drivers",
     "sentinel",
     "store",
+    "upi_link",
 )
 
 MODULE_SCOPE = "module"

@@ -1,3 +1,5 @@
+import json
+
 from sms_tool.observability.diagnostics import SanitizingTextIO, safe_print
 from sms_tool.kernel.sanitizer import (
     POLICY_SCHEMA,
@@ -65,6 +67,31 @@ def test_safe_print_sanitizes_operator_output(capsys):
     output = capsys.readouterr().out
     assert "user:pass" not in output
     assert "[REDACTED]" in output
+
+
+def test_sanitize_log_text_keeps_compact_ipc_json_parseable():
+    """Regression 2026-12-28: a credentialed proxy and a masked email on one compact JSON line.
+
+    ``proxy_credentials`` used ``[^/\\s]*@``, which crosses quotes/commas/braces on a
+    single-line IPC payload (compact JSON has no whitespace) up to the next ``@``
+    (a masked account email inside ``json_path``), deleting the JSON syntax between
+    them. The desktop then reported "Backend response parse failed" instead of the
+    50 recovered accounts.
+    """
+    payload = {
+        "attempts": [{"proxy": "http://user:pass@gate.example:2222", "error": "session_cookie_expired"}],
+        "json_path": "F:\\root\\sessions\\session_abc@outlook.com_1.json",
+        "probe_ok": True,
+    }
+    line = "@@SMSWORKBENCH_V2@@" + json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+
+    sanitized = sanitize_log_text(line)
+
+    assert "user:pass" not in sanitized
+    assert "[REDACTED]" in sanitized
+    parsed = json.loads(sanitized.split("@@SMSWORKBENCH_V2@@", 1)[1])
+    assert parsed["probe_ok"] is True
+    assert parsed["attempts"][0]["error"] == "session_cookie_expired"
 
 
 def test_account_labels_are_masked_and_persisted_refs_are_stable():
@@ -267,3 +294,48 @@ def test_handoff_storage_state_is_redacted_as_a_whole_subtree():
     # Renamed variants are the actual risk: the value is still a cookie jar.
     for key in ("storage_state", "storage_state_json", "protocol_storage_state"):
         assert sanitize({key: {"jar": [{"value": _FAKE}]}})[key] == "[REDACTED]", key
+
+
+def test_named_secret_redaction_never_eats_the_closing_json_quote():
+    """A ``session_id=<value>`` URL inside JSON must stay parseable JSON.
+
+    Measured 2026-12-31: ``--create-plan-checkout`` returns a
+    ``confirm_return_url`` like ``...?stripe_session_id=cs_live_...``; the
+    ``named_secret`` text pattern consumed the closing quote of the JSON string
+    too, so the ``@@SMSWORKBENCH_V2@@`` envelope was invalid JSON, the desktop
+    logged "Backend response parse failed" and the dialog showed no result.
+    """
+    import json
+
+    payload = {
+        "ok": True,
+        "confirm_return_url": "https://chatgpt.com/checkout/verify?stripe_session_id=cs_live_abc123&type=hosted",
+        "checkout_url": "https://chatgpt.com/checkout/openai_llc/oaics_abc",
+    }
+    encoded = json.dumps({"payload": sanitize(payload)}, separators=(",", ":"))
+    # The stdout wrapper re-sanitizes serialized text; that pass must not break JSON.
+    for text in (encoded, sanitize_text(encoded)):
+        parsed = json.loads(text)
+        assert parsed["payload"]["ok"] is True
+        assert parsed["payload"]["checkout_url"] == payload["checkout_url"]
+        assert "cs_live_abc123" not in text
+
+    # Quoted free-text secrets are still redacted.
+    assert sanitize_text('password="hunter2"') == "password=[REDACTED]"
+
+
+def test_stripe_publishable_key_is_not_redacted_but_secret_key_is():
+    """``pk_live_`` is public by design; redacting it broke 协议直充.
+
+    Measured 2026-12-31: the checkout-create payload's ``publishable_key`` came
+    back as ``[REDACTED]``, the dialog filled that literal into the key field and
+    the follow-up quote/pay would have sent it to Stripe. Only ``sk_`` is a
+    credential (see docs/current/security-incident-response.md).
+    """
+    publishable = (
+        "pk_live_51HOrSwC6h1nxGoI3lTAgRjYVrz4dU3fVOabyCcKR3pbEJguCVAlqCxdxCUvoRh1XWwRacViovU3kLKvpkjh7IqkW00iXQsjo3n"
+    )
+    assert sanitize({"publishable_key": publishable})["publishable_key"] == publishable
+    assert publishable in sanitize_text(f"key={publishable}")
+    assert sanitize_text("sk_live_abc123") == "[REDACTED]"
+    assert sanitize_text("sk_test_abc123") == "[REDACTED]"

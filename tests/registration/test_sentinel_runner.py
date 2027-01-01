@@ -176,6 +176,53 @@ def test_client_fetches_challenge_and_passes_same_identity_to_runner():
     assert f"oai-did={DEVICE_ID}" in runner.call_args.kwargs["cookie"]
 
 
+def test_client_forges_the_complete_token_in_pure_python_when_the_vm_is_unavailable():
+    """No Turnstile/SO program in the challenge: the token is forgeable without the VM."""
+    challenge = {
+        "token": "challenge-test",
+        "proofofwork": {"required": True, "seed": "1699999999.4242", "difficulty": "0f"},
+        "turnstile": {"required": False},
+        "so": {"required": False},
+    }
+    with (
+        patch(
+            "sms_tool.sentinel.client.run_sentinel_sdk",
+            side_effect=SentinelRunnerError("sentinel_runner_failed:native:sentinel_runtime_missing"),
+        ),
+        patch("sms_tool.sentinel.client._challenge", return_value=(challenge, "gAAAAACproof~S")),
+    ):
+        result = client.issue_sentinel_token(
+            flow="authorize_continue", device_id=DEVICE_ID, session=_Session(), profile=PROFILE
+        )
+
+    token = json.loads(result.token)
+    assert token["c"] == "challenge-test"
+    assert token["id"] == DEVICE_ID
+    assert token["flow"] == "authorize_continue"
+    assert token["t"] is None
+    assert token["p"].startswith("gAAAAAB")
+
+
+def test_client_keeps_failing_closed_when_the_challenge_needs_the_vm():
+    challenge = {
+        "token": "challenge-test",
+        "proofofwork": {"required": True, "seed": "1699999999.4242", "difficulty": "0f"},
+        "turnstile": {"required": True, "dx": "Z2FybWFnZQ=="},
+        "so": {"required": False},
+    }
+    with (
+        patch(
+            "sms_tool.sentinel.client.run_sentinel_sdk",
+            side_effect=SentinelRunnerError("sentinel_runner_failed:native:sentinel_runtime_missing"),
+        ),
+        patch("sms_tool.sentinel.client._challenge", return_value=(challenge, "gAAAAACproof~S")),
+    ):
+        with pytest.raises(SentinelRunnerError, match="sentinel_runner_failed:native"):
+            client.issue_sentinel_token(
+                flow="authorize_continue", device_id=DEVICE_ID, session=_Session(), profile=PROFILE
+            )
+
+
 def test_client_splits_runner_so_out_of_main_token():
     """runner 的 ``_so`` 必须从主 token 中剥离，并改包成 SO-Token 头的 JSON。"""
     session = _Session()
@@ -737,3 +784,57 @@ def test_checkout_sentinel_mint_reuses_a_successful_result():
     assert headers["OpenAI-Sentinel-SO-Token"] == "so-fixture"
     assert len(calls) == 1
     client._CHECKOUT_MINT_CACHE.clear()
+
+
+def test_solve_has_a_wall_clock_bound_and_reports_a_distinct_timeout(monkeypatch):
+    """2026-12-28 scan R3: ``timeout_seconds`` was discarded (``_ = timeout_seconds``)
+    so a wedged native VM could block the worker forever."""
+    import time as _time
+
+    from sms_tool.sentinel import runner
+
+    def _hang(*_args, **_kwargs):
+        _time.sleep(5)
+        return "{}"
+
+    monkeypatch.setattr(runner, "solve_challenge", _hang)
+    with pytest.raises(SentinelRunnerError) as caught:
+        runner._solve_with_deadline({}, {}, verify_hash=False, timeout_seconds=1)
+    assert "sentinel_runner_timeout" in str(caught.value)
+
+
+def test_challenge_http_leg_splits_the_callers_budget_across_retries():
+    """2026-12-28 scan R3: ``http_retries`` attempts x the caller's whole budget
+    made a "30 s" mint cost up to 3x the budget; the budget is split instead."""
+    from sms_tool.sentinel import client as sentinel_client
+
+    captured: dict = {}
+    with (
+        patch.object(
+            sentinel_client,
+            "request_attempts",
+            return_value=3,
+        ),
+        patch.object(sentinel_client, "request_with_retry", side_effect=request_with_retry_probe(captured)),
+    ):
+        sentinel_client._challenge(
+            _SessionStub(), flow="authorize_continue", device_id=DEVICE_ID, profile=PROFILE, timeout_seconds=30
+        )
+    assert captured["timeout"] == 10
+    assert "attempts" not in captured
+
+
+class _SessionStub:
+    cookies = None
+
+
+def request_with_retry_probe(captured):
+    def _probe(*args, **kwargs):
+        captured.update(kwargs)
+        return type(
+            "R",
+            (),
+            {"status_code": 200, "json": staticmethod(lambda: {"token": "t", "turnstile": {"dx": "d"}})},
+        )()
+
+    return _probe
