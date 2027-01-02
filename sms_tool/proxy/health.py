@@ -29,6 +29,17 @@ _FILE_LOCK = threading.Lock()
 # Additive-smoothing prior for the success rate used by ``ProxyHealthTracker.rank``.
 # 1 == Laplace. See the ``rank`` docstring for why the raw ratio is not enough.
 _SMOOTHING_PRIOR = 1.0
+#: Cooldown tiers by failure evidence. A bad credential is not a transient
+#: timeout: it stays quarantined for 30 minutes, a Cloudflare/challenge verdict
+#: for 10, a transport drop for a minute. The first cooldown (3rd failure) uses
+#: the tier's base; every later consecutive failure doubles it up to the cap.
+_COOLDOWN_TIERS: tuple[tuple[tuple[str, ...], float], ...] = (
+    (("407", "401", "proxy authentication", "invalid_auth", "invalid credentials", "credential"), 1800.0),
+    (("403", "429", "challenge", "cloudflare", "forbidden", "blocked", "cf-"), 600.0),
+    (("timeout", "timed out", "timed_out", "502", "503", "504", "tunnel", "reset", "eof", "ssl"), 60.0),
+)
+_COOLDOWN_DEFAULT_SECONDS = 120.0
+_COOLDOWN_MAX_SECONDS = 1800.0
 #: Idle rows older than 24h decay so ancient failures do not permanently poison
 #: a recovered residential gateway.
 _DECAY_WINDOW_SECONDS = 86_400.0
@@ -114,17 +125,37 @@ class ProxyHealthTracker:
                 keys.append(extra)
         now = time.time()
 
+        # The cooldown belongs to the exit that failed, not to the gateway it
+        # shares: an aggregate row still carries the counters (a brand-new
+        # session on a known-bad endpoint inherits the record and is ranked
+        # down by rate) but only the exact session row arms the cooldown, so
+        # one 403-storm on one sticky session no longer freezes its siblings.
+        exact_key = self.key(proxy)
+
         def mutate(data: dict[str, Any]) -> None:
             for item_key in keys:
                 row = data.setdefault(
                     item_key,
                     {"success": 0, "failure": 0, "cooldown_until": 0, "last_error": "", "updated_at": now},
                 )
-                _record_row(row, ok=ok, error=error, now=now)
+                _record_row(row, ok=ok, error=error, now=now, allow_cooldown=item_key == exact_key)
             self._prune_stale(data, now)
 
         with _FILE_LOCK:
             update_state_file(self._path, mutate, compact=True)
+
+    def cooldown_remaining(self, proxy: str) -> float:
+        """Seconds this exit is still cooling across all three of its row keys."""
+        if not str(proxy or "").strip():
+            return 0.0
+        keys = (self.key(proxy), self.template_key(proxy), self._endpoint_key(proxy))
+        data = self._read()
+        until = 0.0
+        for key in keys:
+            row = data.get(key)
+            if isinstance(row, Mapping):
+                until = max(until, float(row.get("cooldown_until") or 0))
+        return max(0.0, until - time.time())
 
     def rank(self, proxies: list[str]) -> list[str]:
         """Order candidates worst-last: cooling, then worst success rate, then most failed.
@@ -172,8 +203,31 @@ class ProxyHealthTracker:
         return _rank_proxies_from_data(data, proxies, now)
 
 
-def _record_row(row: dict[str, Any], *, ok: bool, error: str, now: float) -> None:
-    """Fold one outcome into one health row (decay, counters, cooldown)."""
+def cooldown_seconds_for(error: str, fail_streak: int) -> float:
+    """Cooldown for one failure: tier base, doubled per consecutive failure.
+
+    ``fail_streak`` is the row's consecutive-failure count including this one;
+    the streak is what makes recovery a half-open probe: the row re-enters the
+    pool when the cooldown expires, one success resets it, and another failure
+    waits twice as long.
+    """
+    text = str(error or "").lower()
+    base = _COOLDOWN_DEFAULT_SECONDS
+    for needles, seconds in _COOLDOWN_TIERS:
+        if any(needle in text for needle in needles):
+            base = seconds
+            break
+    exponent = max(0, min(int(fail_streak) - 3, 6))
+    return min(base * 2**exponent, _COOLDOWN_MAX_SECONDS)
+
+
+def _record_row(row: dict[str, Any], *, ok: bool, error: str, now: float, allow_cooldown: bool = True) -> None:
+    """Fold one outcome into one health row (decay, counters, tiered cooldown).
+
+    ``allow_cooldown=False`` updates the counters only: that is what the
+    aggregate gateway/template rows get when the proxy carries a session
+    identity, so the cooldown stays on the exit that actually failed.
+    """
     last_ts = float(row.get("updated_at") or 0)
     if last_ts > 0 and (now - last_ts) >= _DECAY_WINDOW_SECONDS:
         row["success"] = int(row.get("success", 0) or 0) // 2
@@ -185,8 +239,12 @@ def _record_row(row: dict[str, Any], *, ok: bool, error: str, now: float) -> Non
     failure = int(row.get("failure", 0) or 0)
     if ok:
         row["cooldown_until"] = 0
-    elif failure >= 3 and failure > int(row.get("success", 0) or 0):
-        row["cooldown_until"] = now + 120
+        row["fail_streak"] = 0
+        return
+    streak = int(row.get("fail_streak", 0) or 0) + 1
+    row["fail_streak"] = streak
+    if allow_cooldown and failure >= 3 and failure > int(row.get("success", 0) or 0):
+        row["cooldown_until"] = now + cooldown_seconds_for(error, streak)
 
 
 def _rank_proxies_from_data(data: Mapping[str, Any], proxies: list[str], now: float) -> list[str]:
@@ -244,4 +302,10 @@ def rank_proxies(health_json: str, proxies: list[str], now: float) -> list[str]:
     return _rank_proxies_from_json(health_json, proxies, now)
 
 
-__all__ = ["ProxyHealthTracker", "proxy_health_key", "proxy_health_template_key", "rank_proxies"]
+__all__ = [
+    "ProxyHealthTracker",
+    "cooldown_seconds_for",
+    "proxy_health_key",
+    "proxy_health_template_key",
+    "rank_proxies",
+]

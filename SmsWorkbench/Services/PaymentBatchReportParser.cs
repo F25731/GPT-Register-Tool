@@ -1,5 +1,6 @@
 using System.Text.Json;
 using SmsWorkbench.Localization;
+using SmsWorkbench.Models;
 
 namespace SmsWorkbench.Services
 {
@@ -182,6 +183,70 @@ namespace SmsWorkbench.Services
                 ? quotaElement.GetRawText()
                 : "{}";
             return Loc.T("Seashore 额度：") + quota;
+        }
+
+        public static IReadOnlyList<PaymentOperationRow> ParsePaymentOperations(JsonElement report)
+        {
+            var rows = new List<PaymentOperationRow>();
+            if (report.ValueKind != JsonValueKind.Object
+                || !report.TryGetProperty("records", out JsonElement records)
+                || records.ValueKind != JsonValueKind.Array)
+                return rows;
+            foreach (JsonElement record in records.EnumerateArray())
+            {
+                if (record.ValueKind != JsonValueKind.Object)
+                    continue;
+                rows.Add(new PaymentOperationRow(
+                    OperationId: JsonString(record, "operation_id"),
+                    IdempotencyKeyHash: JsonString(record, "idempotency_key_hash"),
+                    Status: JsonString(record, "status"),
+                    Stage: JsonString(record, "stage"),
+                    PaymentMethod: JsonString(record, "payment_method"),
+                    Operation: JsonString(record, "operation"),
+                    Attempt: JsonInt(record, "attempt"),
+                    ReplayBlocked: JsonBool(record, "replay_blocked"),
+                    RequiresReconciliation: JsonBool(record, "requires_reconciliation"),
+                    ReconciledVerdict: JsonString(record, "reconciled_verdict"),
+                    ErrorCode: JsonString(record, "error_code"),
+                    UpdatedAt: JsonInt(record, "updated_at").ToString()));
+            }
+            return rows;
+        }
+
+        public static string FormatPaymentOperations(JsonElement report)
+        {
+            if (report.ValueKind != JsonValueKind.Object)
+                return Loc.T("支付对账台账查询失败：") + Loc.T("未知错误");
+            if (!JsonBool(report, "ok"))
+                return Loc.T("支付对账台账查询失败：") + FirstNonEmpty(JsonString(report, "error"), Loc.T("未知错误"));
+            int total = JsonInt(report, "total");
+            int blocked = JsonInt(report, "replay_blocked");
+            string summary = Loc.F("支付对账台账：共 {0} 条，阻塞重放 {1} 条", total, blocked);
+            if (!report.TryGetProperty("records", out JsonElement records) || records.ValueKind != JsonValueKind.Array)
+                return summary;
+            var rows = new List<string>();
+            foreach (JsonElement record in records.EnumerateArray())
+            {
+                if (record.ValueKind != JsonValueKind.Object || !JsonBool(record, "replay_blocked"))
+                    continue;
+                string id = FirstNonEmpty(JsonString(record, "operation_id"), JsonString(record, "idempotency_key_hash"));
+                rows.Add(Loc.F("{0}（{1}）", id, FirstNonEmpty(JsonString(record, "error_code"), JsonString(record, "status"))));
+                if (rows.Count >= 8)
+                    break;
+            }
+            return rows.Count == 0 ? summary : summary + " · " + string.Join("，", rows);
+        }
+
+        public static string FormatPaymentOperationResolve(JsonElement report)
+        {
+            if (report.ValueKind != JsonValueKind.Object)
+                return Loc.T("支付对账结案失败：") + Loc.T("未知错误");
+            if (!JsonBool(report, "ok"))
+                return Loc.T("支付对账结案失败：") + FirstNonEmpty(JsonString(report, "error"), Loc.T("未知错误"));
+            string verdict = JsonString(report, "reconciled_verdict");
+            string status = JsonString(report, "status");
+            string replay = JsonBool(report, "replay_allowed") ? Loc.T("允许重放") : Loc.T("禁止重放");
+            return Loc.F("支付对账已结案：结论 {0} · 状态 {1} · {2}", verdict, status, replay);
         }
 
         public static string JsonString(JsonElement element, string name)

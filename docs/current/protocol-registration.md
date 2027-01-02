@@ -754,11 +754,25 @@ curl-impersonate — that is the whole point of having it — and it is
 
 `auth_headers.supported_profile_names()` filters the profile table through
 the active backend, so selection never offers a preset the transport cannot
-send. The per-account extension permutation in `transport/tls_fingerprint.py` is a libcurl
-option and therefore curl-only; a `wreq` session reports
-`backend-without-curl-options:wreq` in its fingerprint summary rather than
-claiming a rotation it did not perform. Request kwargs the adapter cannot
+send. The per-account extension permutation in `transport/tls_fingerprint.py`
+feeds **both** stacks from the same derivation: `curl_cffi` takes it as
+`CurlOpt.TLS_EXTENSION_ORDER`, `wreq` as
+`TlsOptions(extension_permutation=[ExtensionType...])` mapped through
+`WREQ_EXTENSION_MEMBERS` (measured 2027-01-02 on wreq 0.13.1 against
+`tls.peet.ws`: preset `6f7889b9…`, two different orders `2a33d0b6…` /
+`f9622bb3…`, all HTTP 200). A session that cannot take the order reports
+`backend-without-extension-order:<backend>` in its fingerprint summary rather
+than claiming a rotation it did not perform. Request kwargs the adapter cannot
 express raise `TypeError` instead of being ignored.
+
+**Live A/B (2027-01-02, `scripts/protocol_backend_canary.py`, no account):**
+through the configured residential exit, both stacks answered HTTP 200 on
+`auth.openai.com/robots.txt` and `chatgpt.com/api/auth/csrf`, with per-account
+JA3 on both (`firefox144` seed-a `172886f9…` / `3bff4f44…` on curl / wreq, seed-b
+`483ba6c8…` / `d5c2800d…`; `chrome146` differs per handshake on wreq). The
+canary percentage stays 0 until an operator runs that script on their own exit
+and decides; the script exits non-zero when either stack fails at the transport
+level, so it can be scheduled like `scripts/payment_canary.py`.
 
 Measured caveats (wreq 0.13.0, 2026-11-19, offline against a local HTTP server):
 

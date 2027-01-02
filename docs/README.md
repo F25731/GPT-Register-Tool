@@ -54,7 +54,7 @@ Directory layout (since 2026-09-06):
   `python -m sms_tool --doctor`）。每条清单按顺序可执行，并指向负责该行为的
   `file.py:line`。排错时**先读这个**，再去读契约文档。
 - [Rust Acceleration](current/rust-acceleration.md) - `native/sentinel_vm/` 进程内
-  Rust Sentinel FFI（零 Node.js 依赖）与 5 个领域 PyO3 扩展（88 个热点单元）的覆盖范围、实测加速比与开关约定。
+  Rust Sentinel FFI（零 Node.js 依赖）与 5 个领域 PyO3 扩展（89 个热点单元）的覆盖范围、实测加速比与开关约定。
 - [Type Checking](current/typing.md) - pyright 逐文件 ratchet：为什么是 ratchet、
   如何安装与运行、修一条类型错误的首选写法。
 - [C# Gates](current/dotnet-gates.md) - C# 构建告警门禁：零基线、为什么解析控制台
@@ -66,6 +66,7 @@ Directory layout (since 2026-09-06):
 
 ## Release notes（docs/releases/，一个发布标签一份，不回写）
 
+- [v2027.01.02 发布说明](releases/release-v2027.01.02.md) - 429 熔断按出口隔离、代理健康冷却分档且只落失败出口、跨账本出口声誉、wreq 传输栈接通与每账号 TLS 扩展重排、支付幂等台账 CLI 与桌面面板、Rust 89 单元（新增 cookie-header-rs / upi-extract-rs，扩展 cfworker-html-rs）。
 - [v2027.01.01 发布说明](releases/release-v2027.01.01.md) - 新年快乐！新增协议直充与价格护栏、被动人机验证求解、可读执行结果、Sentinel 纯 Python 兜底与 T0 支付 canary，修复 IPC 脱敏破坏 JSON、前置读代理重试与求解器代理凭据解码。
 - [v2026.12.24 发布说明](releases/release-v2026.12.24.md) - 新增 Browser302 云端反检测浏览器注册驱动，代理桥统一原生 `proxy-pool-rs` 并退役 Python asyncio 中继，进程内原生 UPI 回归，桌面与后端端到端协作式取消，修复安装器自定义目录卸载保护。
 - [v2026.12.20 发布说明](releases/release-v2026.12.20.md) - 新增 Seashore/CDK 提链适配与 Rust 代理引擎 `https://`/边缘探测，桌面列表读物化列提速，修复密码泳道 OTP 重发、出口国家审计 unknown 与 Rust/Python 解析差异，并回退低倍率 Rust 单元。

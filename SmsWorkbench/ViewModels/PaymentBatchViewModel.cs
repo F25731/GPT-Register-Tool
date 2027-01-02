@@ -5,6 +5,7 @@ using System.Diagnostics.CodeAnalysis;
 using System.Text.Json;
 
 using SmsWorkbench.Localization;
+using SmsWorkbench.Models;
 
 namespace SmsWorkbench.ViewModels
 {
@@ -32,6 +33,10 @@ namespace SmsWorkbench.ViewModels
         [ObservableProperty] private string manualAccessTokens = "";
         [ObservableProperty] private string canaryText = "0";
         [ObservableProperty] private string batchId = "";
+        [ObservableProperty] private string paymentOperationId = "";
+        [ObservableProperty] private string paymentOperationVerdict = "paid";
+        [ObservableProperty] private string paymentOperationNote = "";
+        [ObservableProperty] private PaymentOperationRow? selectedPaymentOperation;
         [ObservableProperty] private bool resumeCheckpoint;
         [ObservableProperty] private string extractServerApiBase = "";
         [ObservableProperty] private string extractServerCdk = "";
@@ -112,6 +117,8 @@ namespace SmsWorkbench.ViewModels
 
         public IReadOnlyList<PaymentMethodOption> PaymentMethodOptions { get; }
 
+        public IReadOnlyList<string> PaymentOperationVerdicts { get; } = ["paid", "failed"];
+
         public IReadOnlyList<int> WorkerOptions { get; }
 
         public IReadOnlyList<int> RetryOptions { get; }
@@ -123,6 +130,14 @@ namespace SmsWorkbench.ViewModels
             Array.Empty<PaymentProxyCountryOption>();
 
         public ObservableCollection<PaymentBatchResultRow> Results { get; } = new();
+
+        public ObservableCollection<PaymentOperationRow> PaymentOperations { get; } = new();
+
+        partial void OnSelectedPaymentOperationChanged(PaymentOperationRow? value)
+        {
+            if (value is not null && value.RecordId.Length > 0)
+                PaymentOperationId = value.RecordId;
+        }
 
         public string AccountSummary => _accounts.Length > 0
             ? Loc.F("账号 {0}  ·  AT 已获取 {1}", _accounts.Length, _accounts.Count(account => account.HasAccessToken))
@@ -265,6 +280,96 @@ namespace SmsWorkbench.ViewModels
             catch (Exception exception)
             {
                 Status = Loc.T("代理探测失败：") + exception.Message;
+            }
+            finally
+            {
+                IsRunning = false;
+            }
+        }
+
+        private void ApplyPaymentOperations(JsonElement report)
+        {
+            IReadOnlyList<PaymentOperationRow> rows = PaymentBatchReportParser.ParsePaymentOperations(report);
+            PaymentOperations.Clear();
+            foreach (PaymentOperationRow row in rows)
+                PaymentOperations.Add(row);
+            // Keep the operator's selection when the same record is still listed.
+            if (PaymentOperationId.Length > 0)
+                SelectedPaymentOperation = PaymentOperations.FirstOrDefault(
+                    row => string.Equals(row.RecordId, PaymentOperationId, StringComparison.OrdinalIgnoreCase));
+        }
+
+        private async Task ReloadPaymentOperationsAsync(CancellationToken cancellationToken)
+        {
+            // A resolve changes the record's replay state, so refresh the grid so
+            // the operator sees the new status without pressing the button again.
+            try
+            {
+                JsonElement report = await _paymentBatchService.ListPaymentOperationsAsync(cancellationToken);
+                ApplyPaymentOperations(report);
+            }
+            catch (Exception exception) when (exception is not OperationCanceledException)
+            {
+                Status = Loc.T("支付对账台账查询失败：") + exception.Message;
+            }
+        }
+
+        [RelayCommand(CanExecute = nameof(CanSaveExtractServerConfiguration))]
+        private async Task ListPaymentOperationsAsync(CancellationToken cancellationToken)
+        {
+            Status = Loc.T("正在查询支付对账台账...");
+            IsRunning = true;
+            try
+            {
+                JsonElement report = await _paymentBatchService.ListPaymentOperationsAsync(cancellationToken);
+                ApplyPaymentOperations(report);
+                Status = PaymentBatchReportParser.FormatPaymentOperations(report);
+            }
+            catch (OperationCanceledException)
+            {
+                Status = Loc.T("支付对账台账查询已取消。");
+            }
+            catch (TimeoutException)
+            {
+                Status = Loc.T("支付对账台账查询超时。");
+            }
+            catch (Exception exception)
+            {
+                Status = Loc.T("支付对账台账查询失败：") + exception.Message;
+            }
+            finally
+            {
+                IsRunning = false;
+            }
+        }
+
+        [RelayCommand(CanExecute = nameof(CanSaveExtractServerConfiguration))]
+        private async Task ResolvePaymentOperationAsync(CancellationToken cancellationToken)
+        {
+            Status = Loc.T("正在提交支付对账结案...");
+            IsRunning = true;
+            try
+            {
+                JsonElement report = await _paymentBatchService.ResolvePaymentOperationAsync(
+                    PaymentOperationId,
+                    PaymentOperationVerdict,
+                    PaymentOperationNote,
+                    cancellationToken);
+                Status = PaymentBatchReportParser.FormatPaymentOperationResolve(report);
+                if (PaymentBatchReportParser.JsonBool(report, "ok"))
+                    await ReloadPaymentOperationsAsync(cancellationToken);
+            }
+            catch (OperationCanceledException)
+            {
+                Status = Loc.T("支付对账结案已取消。");
+            }
+            catch (TimeoutException)
+            {
+                Status = Loc.T("支付对账结案超时。");
+            }
+            catch (Exception exception)
+            {
+                Status = Loc.T("支付对账结案失败：") + exception.Message;
             }
             finally
             {

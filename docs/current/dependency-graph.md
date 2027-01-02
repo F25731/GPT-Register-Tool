@@ -17,9 +17,9 @@ the *gate* (per-pair, only-down); this file is the *view*.
 
 | Measure | Value |
 | --- | ---: |
-| Modules | 387 |
-| Module-level import edges | 1375 |
-| Delayed (function-local) edges | 368 |
+| Modules | 388 |
+| Module-level import edges | 1396 |
+| Delayed (function-local) edges | 374 |
 | Type-only (`if TYPE_CHECKING`) edges | 78 |
 | Strongly connected components (size > 1) | 0 |
 | Modules inside a cycle | 0 |
@@ -44,16 +44,16 @@ None.
 | --- | ---: |
 | `sms_tool.kernel.native_loader` | 80 |
 | `sms_tool.config` | 61 |
-| `sms_tool.transport` | 48 |
+| `sms_tool.transport` | 49 |
 | `sms_tool.transport.endpoints` | 47 |
 | `sms_tool.proxy.entry` | 37 |
 | `sms_tool.kernel.sanitizer` | 33 |
 | `sms_tool.kernel.paths` | 32 |
 | `sms_tool.transport.auth_headers` | 27 |
 | `sms_tool.observability.operator_output` | 24 |
+| `sms_tool.kernel.coercion` | 19 |
 | `sms_tool.payment.pp_link_helpers` | 18 |
 | `sms_tool.payment.wire` | 16 |
 | `sms_tool.payment.checkout_contract` | 15 |
 | `sms_tool.registration.state` | 15 |
 | `sms_tool.transport.http_client` | 15 |
-| `sms_tool.upi_link.constants` | 14 |
